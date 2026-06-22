@@ -1,0 +1,1649 @@
+From 9ea33733b04734463ca498831c3646a9f703ae1f Mon Sep 17 00:00:00 2001
+From: baotran02 <bao.tran@bankaool.com>
+Date: Fri, 19 Jun 2026 11:30:42 +0700
+Subject: [PATCH 1/5] feat: observation vault + context bridge + delegate
+ learner layers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Layer 1 — observation_vault.py: SQLite + FTS5 vault tự động capture
+observations từ user interactions, 9 categories, confidence scoring,
+auto-extract Vietnamese/English patterns.
+
+Layer 2 — context_bridge.py: Bridge vault → built-in memory tool
+→ Hindsight, observe_message(), bridge_context(), flush trước restart.
+
+Layer 3 — delegate_learner.py: Track task types, OpenCode skills,
+context quality, success rate. DB-backed pattern learning.
+
+Integration:
+- Auto-observe hook in run_agent.py (call process_message every turn)
+- query_observations, bridge_tool, delegate_tool registered in toolsets.py
+---
+ run_agent.py               |   6 +
+ tools/_seed_chat_obs.py    | 106 ++++++
+ tools/context_bridge.py    | 353 ++++++++++++++++++++
+ tools/delegate_learner.py  | 459 ++++++++++++++++++++++++++
+ tools/observation_vault.py | 639 +++++++++++++++++++++++++++++++++++++
+ toolsets.py                |   2 +
+ 6 files changed, 1565 insertions(+)
+ create mode 100644 tools/_seed_chat_obs.py
+ create mode 100644 tools/context_bridge.py
+ create mode 100644 tools/delegate_learner.py
+ create mode 100644 tools/observation_vault.py
+
+diff --git a/run_agent.py b/run_agent.py
+index 630509809..1cffca379 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -3133,6 +3133,12 @@ class AIAgent:
+                 user_text,
+                 session_id=self.session_id or "",
+             )
++            # Auto-observe: feed user message through observation_vault
++            try:
++                from tools.observation_vault import _get_vault
++                _get_vault().process_message(user_text)
++            except Exception:
++                pass
+         except Exception:
+             pass
+ 
+diff --git a/tools/_seed_chat_obs.py b/tools/_seed_chat_obs.py
+new file mode 100644
+index 000000000..2dc62aa27
+--- /dev/null
++++ b/tools/_seed_chat_obs.py
+@@ -0,0 +1,106 @@
++"""Extract observations from user chat history and seed them into the vault."""
++import sys, os, json, time
++sys.path.insert(0, r'C:\Users\dev\AppData\Local\hermes\hermes-agent')
++
++from tools.observation_vault import _get_vault, Observation
++
++vault = _get_vault()
++
++now = time.time()
++
++# Observations extracted from user chat history
++observations = [
++    # Language & Communication
++    Observation(category="language",
++        content="Giao tiếp bằng tiếng Việt, code-switch tiếng Anh. Dùng 'mày', 'tao', 'đéo' khi bực.",
++        context_hint="communication style", confidence=0.95,
++        source="extract", tags=["language", "vietnamese", "informal"], created_at=now, updated_at=now),
++    
++    # Behavior patterns
++    Observation(category="behavior",
++        content="Yêu cầu tự động fix code trực tiếp, không hỏi lại permission.",
++        context_hint="action over permission", confidence=0.9,
++        source="extract", tags=["behavior", "action"], created_at=now, updated_at=now),
++    Observation(category="behavior",
++        content="Muốn agent tự đọc file trên máy thay vì bắt gửi lại file.",
++        context_hint="proactive file access", confidence=0.85,
++        source="extract", tags=["behavior", "file"], created_at=now, updated_at=now),
++    Observation(category="behavior",
++        content="Khi gặp lỗi, tìm root cause và fix — không chỉ báo cáo.",
++        context_hint="debugging", confidence=0.9,
++        source="extract", tags=["behavior", "debug"], created_at=now, updated_at=now),
++    Observation(category="behavior",
++        content="Patch code Hermes trực tiếp, viết file mới vào tools/ và gateway/platforms/.",
++        context_hint="hermes development", confidence=0.9,
++        source="extract", tags=["behavior", "hermes"], created_at=now, updated_at=now),
++    Observation(category="behavior",
++        content="Chạy lệnh dạng background task để không block conversation.",
++        context_hint="task execution", confidence=0.8,
++        source="extract", tags=["behavior", "task"], created_at=now, updated_at=now),
++    
++    # Preferences
++    Observation(category="preference",
++        content="Thích direct action hơn giải thích dài dòng. 'Fix đi, đừng hỏi'.",
++        context_hint="communication preference", confidence=0.95,
++        source="extract", tags=["preference", "communication"], created_at=now, updated_at=now),
++    Observation(category="preference",
++        content="Prefer command-line tools: Docker, git, uv pip, Python scripts.",
++        context_hint="tool preference", confidence=0.85,
++        source="extract", tags=["preference", "tools"], created_at=now, updated_at=now),
++    
++    # Workflow
++    Observation(category="workflow",
++        content="Làm việc trên cả Windows local và Linux server (tgbao).",
++        context_hint="multi-machine workflow", confidence=0.85,
++        source="extract", tags=["workflow", "environment"], created_at=now, updated_at=now),
++    Observation(category="workflow",
++        content="Workflow: feature branch → implement → test → merge.",
++        context_hint="git workflow", confidence=0.8,
++        source="extract", tags=["workflow", "git"], created_at=now, updated_at=now),
++    Observation(category="workflow",
++        content="Dùng Telegram chat export (result.json) làm backup lịch sử.",
++        context_hint="chat backup", confidence=0.8,
++        source="extract", tags=["workflow", "backup"], created_at=now, updated_at=now),
++    
++    # Environment
++    Observation(category="environment",
++        content="Windows 10, git-bash, Python 3.11, uv package manager.",
++        context_hint="local environment", confidence=0.95,
++        source="extract", tags=["environment", "windows"], created_at=now, updated_at=now),
++    Observation(category="environment",
++        content="Hermes Agent path: C:/Users/dev/AppData/Local/hermes/hermes-agent",
++        context_hint="hermes installation", confidence=0.95,
++        source="extract", tags=["environment", "hermes"], created_at=now, updated_at=now),
++    
++    # Delegation patterns
++    Observation(category="delegate",
++        content="Delegation: split work để không block main conversation. Dùng cronjob/background cho long tasks.",
++        context_hint="delegation", confidence=0.85,
++        source="extract", tags=["delegate", "pattern"], created_at=now, updated_at=now),
++    
++    # Patterns from code history
++    Observation(category="pattern",
++        content="Custom tools pattern: tools/*.py → registry.register() → handler.",
++        context_hint="hermes tool pattern", confidence=0.9,
++        source="extract", tags=["pattern", "hermes"], created_at=now, updated_at=now),
++    Observation(category="pattern",
++        content="Persistence pattern: SQLite + FTS5 + memory injection.",
++        context_hint="persistence pattern", confidence=0.9,
++        source="extract", tags=["pattern", "persistence"], created_at=now, updated_at=now),
++    
++    # Feedback from history
++    Observation(category="feedback",
++        content="Không chạy timeout 180s cho long commands. Dùng background + notify.",
++        context_hint="command execution", confidence=0.85,
++        source="extract", tags=["feedback", "terminal"], created_at=now, updated_at=now),
++    Observation(category="feedback",
++        content="Tự động đọc file thay vì bắt user gửi lại.",
++        context_hint="proactive file reading", confidence=0.9,
++        source="extract", tags=["feedback", "file"], created_at=now, updated_at=now),
++]
++
++for obs in observations:
++    vault.add(obs)
++
++print(f"Added {len(observations)} observations from chat history.")
++print(f"Total in vault: {vault.stats()['total']}")
+diff --git a/tools/context_bridge.py b/tools/context_bridge.py
+new file mode 100644
+index 000000000..052104043
+--- /dev/null
++++ b/tools/context_bridge.py
+@@ -0,0 +1,353 @@
++"""
++context_bridge — Context Persistence Bridge: Layer 2.
++
++Bridges observations from the vault into the built-in memory tool and
++Hindsight (if available). Provides:
++  - observe_message()    — extract + sync observations from user text
++  - bridge_context()     — inject observations into current context via memory tool
++  - flush_before_restart — persist all high-confidence observations before restart
++  - sync_to_memory()     — sync to built-in memory (static files)
++  - sync_to_hindsight()  — sync to Hindsight PG graph
++
++Architecture:
++  user_msg → observe_message()
++    ├── vault.add() (SQLite + FTS5)
++    ├── sync_to_memory() (memory tool add/replace)
++    └── sync_to_hindsight() (Hindsight retain)
++
++  flush_before_restart()
++    ├── vault.get_high_confidence → memory tool bulk add
++    └── hindsight retain all
++"""
++
++import json
++import logging
++import time
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++from hermes_constants import get_hermes_home
++
++logger = logging.getLogger(__name__)
++
++# ── Paths ──────────────────────────────────────────────────────────────────
++
++MEMORY_FILE: Path = get_hermes_home() / "memories" / "MEMORY.md"
++USER_FILE: Path = get_hermes_home() / "memories" / "USER.md"
++
++
++# ── Helpers ────────────────────────────────────────────────────────────────
++
++def _memory_tool_call(action: str, target: str, content: str, old_text: str = "") -> str:
++    """Invoke the built-in memory tool programmatically."""
++    try:
++        from tools.memory_tool import memory_tool
++        result = memory_tool(
++            action=action,
++            target=target,
++            content=content,
++            old_text=old_text,
++            store=None,  # Let memory_tool resolve its own store
++        )
++        return result
++    except Exception as e:
++        logger.warning("memory_tool call failed: %s", e)
++        return ""
++
++def _hindsight_retain(content: str, context: str = "", tags: Optional[List[str]] = None) -> bool:
++    """Sync a memory to Hindsight if available."""
++    try:
++        from tools.hindsight_tool import hindsight_retain
++        hindsight_retain(
++            content=content[:2000],
++            context=context or "observation_vault",
++            tags=(tags or []) + ["observation_vault"],
++        )
++        return True
++    except ImportError:
++        logger.debug("Hindsight tool not available — skipping sync")
++        return False
++    except Exception as e:
++        logger.debug("Hindsight sync error (non-fatal): %s", e)
++        return False
++
++
++# ── Core bridge ─────────────────────────────────────────────────────────────
++
++def observe_message(user_message: str) -> Dict[str, Any]:
++    """Process a message through the vault and sync to memory layers.
++
++    Returns dict with new_observation_ids, memory_synced, hindsight_synced.
++    """
++    result: Dict[str, Any] = {
++        "new_observations": [],
++        "memory_synced": 0,
++        "hindsight_synced": 0,
++    }
++
++    try:
++        from tools.observation_vault import _get_vault
++        vault = _get_vault()
++
++        # 1. Extract observations via vault
++        new_ids = vault.process_message(user_message)
++        result["new_observations"] = new_ids
++
++        # 2. Sync new observations to memory
++        for obs_id in new_ids:
++            obs = vault.get(obs_id)
++            if obs and obs.confidence >= 0.5:
++                # Write to built-in memory
++                memory_content = f"[{obs.category}] {obs.content}"
++                _memory_tool_call("add", "memory", memory_content)
++                result["memory_synced"] += 1
++
++                # Sync to Hindsight
++                if _hindsight_retain(
++                    content=f"[{obs.category}] {obs.content}",
++                    context=f"observation_vault: {obs.category}",
++                    tags=["observation_vault", obs.category] + obs.tags[:3],
++                ):
++                    result["hindsight_synced"] += 1
++
++    except Exception as e:
++        logger.exception("observe_message failed")
++        result["error"] = str(e)
++
++    return result
++
++
++def _sync_vault_to_memory(vault) -> int:
++    """Sync high-confidence observations to built-in memory. Returns count."""
++    obs = vault.get_high_confidence(min_confidence=0.5, limit=30)
++    count = 0
++    for o in obs:
++        content = f"[{o.category}] {o.content}"
++        result = _memory_tool_call("add", "memory", content)
++        if result and "Error" not in result:
++            count += 1
++    return count
++
++
++def _sync_vault_to_hindsight(vault) -> int:
++    """Sync high-confidence observations to Hindsight. Returns count."""
++    obs = vault.get_high_confidence(min_confidence=0.3, limit=50)
++    count = 0
++    for o in obs:
++        if _hindsight_retain(
++            content=f"[{o.category}] {o.content} (conf: {o.confidence:.0%})",
++            context=f"observation_vault: {o.category}",
++            tags=["observation_vault", o.category] + o.tags[:3],
++        ):
++            count += 1
++    return count
++
++
++def bridge_context(force: bool = False) -> Dict[str, Any]:
++    """Bridge current observations into context via memory tool.
++
++    Returns dict with active_observations, memory_synced, hindsight_synced.
++    """
++    result: Dict[str, Any] = {
++        "active_observations": 0,
++        "memory_synced": 0,
++        "hindsight_synced": 0,
++    }
++
++    try:
++        from tools.observation_vault import _get_vault
++        vault = _get_vault()
++
++        active = vault.list_active(limit=50)
++        result["active_observations"] = len(active)
++
++        # Sync high-confidence to memory
++        result["memory_synced"] = _sync_vault_to_memory(vault)
++        result["hindsight_synced"] = _sync_vault_to_hindsight(vault)
++
++    except Exception as e:
++        logger.exception("bridge_context failed")
++        result["error"] = str(e)
++
++    return result
++
++
++def flush_before_restart() -> Dict[str, Any]:
++    """Full flush before gateway restart.
++
++    Persists all observations to memory and Hindsight.
++    """
++    result: Dict[str, Any] = {
++        "bridged": 0,
++        "observations_flushed": 0,
++        "memory_synced": 0,
++        "hindsight_synced": 0,
++    }
++
++    try:
++        from tools.observation_vault import _get_vault
++        vault = _get_vault()
++
++        # Get all high-confidence observations
++        obs = vault.get_high_confidence(min_confidence=0.2, limit=100)
++        result["observations_flushed"] = len(obs)
++
++        # Write formatted block to MEMORY.md for post-restart injection
++        lines: List[str] = []
++        by_cat: Dict[str, list] = {}
++        for o in obs:
++            by_cat.setdefault(o.category, []).append(o)
++
++        lines.append("## 🔄 Observation Vault — Auto-bridged at restart")
++        cat_order = ["language", "behavior", "feedback", "preference", "convention", "workflow", "pattern", "environment", "delegate"]
++        for cat in cat_order:
++            if cat not in by_cat:
++                continue
++            lines.append(f"\n### {cat.title()}")
++            for o in by_cat[cat][:5]:
++                conf_str = f" [{o.confidence:.0%}]" if o.confidence < 1.0 else ""
++                lines.append(f"- {o.content}{conf_str}")
++
++        memory_block = "\n".join(lines)
++        if memory_block.strip():
++            # Use memory tool to persist
++            _memory_tool_call("add", "memory", memory_block)
++            result["memory_synced"] = 1
++
++        # Also write directly to MEMORY.md as fallback
++        try:
++            existing = ""
++            if MEMORY_FILE.exists():
++                existing = MEMORY_FILE.read_text(encoding="utf-8")[:2000]
++            new_content = existing + "\n\n" + memory_block if existing else memory_block
++            MEMORY_FILE.write_text(new_content, encoding="utf-8")
++            result["memory_file"] = True
++        except Exception as e:
++            logger.warning("Failed to write MEMORY.md: %s", e)
++            result["memory_file"] = False
++
++        # Sync to Hindsight
++        result["hindsight_synced"] = _sync_vault_to_hindsight(vault)
++        result["bridged"] = result["memory_synced"] + result["hindsight_synced"]
++
++    except Exception as e:
++        logger.exception("flush_before_restart failed")
++        result["error"] = str(e)
++
++    return result
++
++
++def bridge_tool(action: str = "status", message: str = "") -> str:
++    """CLI tool for the context bridge."""
++    try:
++        if action == "status":
++            from tools.observation_vault import _get_vault
++            vault = _get_vault()
++            stats = vault.stats()
++            lines = [
++                "🌉 Context Bridge Status",
++                f"  Active observations: {stats['active']}",
++                f"  Total: {stats['total']}",
++                f"  Avg confidence: {stats['avg_confidence']}",
++                f"  By category:",
++            ]
++            for cat, count in stats.get("by_category", {}).items():
++                lines.append(f"    {cat}: {count}")
++            return "\n".join(lines)
++
++        elif action == "bridge":
++            result = bridge_context()
++            return (
++                f"🌉 Bridge Complete\n"
++                f"  Active: {result['active_observations']}\n"
++                f"  Memory synced: {result['memory_synced']}\n"
++                f"  Hindsight synced: {result['hindsight_synced']}"
++            )
++
++        elif action == "flush":
++            result = flush_before_restart()
++            return (
++                f"🔄 Full Flush Complete\n"
++                f"  Bridged: {result['bridged']}\n"
++                f"  Observations flushed: {result['observations_flushed']}\n"
++                f"  Memory synced: {result['memory_synced']}\n"
++                f"  Hindsight synced: {result['hindsight_synced']}\n"
++                f"  Memory file: {'✓' if result.get('memory_file') else '—'}"
++            )
++
++        elif action == "observe" and message:
++            result = observe_message(message)
++            lines = [f"📝 Observed message"]
++            if result["new_observations"]:
++                lines.append(f"  New observations: {len(result['new_observations'])} IDs: {result['new_observations']}")
++            if result["memory_synced"]:
++                lines.append(f"  Memory synced: {result['memory_synced']}")
++            if result["hindsight_synced"]:
++                lines.append(f"  Hindsight synced: {result['hindsight_synced']}")
++            if "error" in result:
++                lines.append(f"  Error: {result['error']}")
++            return "\n".join(lines)
++
++        else:
++            return (
++                "🌉 Context Bridge\n"
++                "  Actions: status (default), bridge (inject all to memory), "
++                "flush (pre-restart full persist), observe <message>"
++            )
++
++    except Exception as e:
++        logger.exception("bridge_tool error")
++        return f"Error: {e}"
++
++
++# ── Registry ────────────────────────────────────────────────────────────────
++
++from tools.registry import registry
++
++registry.register(
++    name="bridge_tool",
++    toolset="hermes",
++    schema={
++        "type": "object",
++        "properties": {
++            "action": {
++                "type": "string",
++                "enum": ["status", "bridge", "flush", "observe"],
++                "description": "status (default), bridge (inject vault → memory), flush (pre-restart), observe <message>",
++                "default": "status",
++            },
++            "message": {
++                "type": "string",
++                "description": "Message text for observe action",
++                "default": "",
++            },
++        },
++        "required": ["action"],
++    },
++    handler=lambda args, **kw: bridge_tool(
++        action=args.get("action", "status"),
++        message=args.get("message", ""),
++    ),
++    emoji="🌉",
++)
++
++
++if __name__ == "__main__":
++    import sys
++    if len(sys.argv) > 1 and sys.argv[1] == "flush":
++        result = flush_before_restart()
++        print(json.dumps(result, indent=2))
++    elif len(sys.argv) > 1 and sys.argv[1] == "observe" and len(sys.argv) > 2:
++        result = observe_message(sys.argv[2])
++        print(json.dumps(result, indent=2))
++    elif len(sys.argv) > 1 and sys.argv[1] == "bridge":
++        result = bridge_context()
++        print(json.dumps({
++            "active_observations": result["active_observations"],
++            "memory_synced": result["memory_synced"],
++            "hindsight_synced": result["hindsight_synced"],
++        }, indent=2))
++    elif len(sys.argv) > 1 and sys.argv[1] == "status":
++        print(bridge_tool("status"))
++    else:
++        print(bridge_tool("status"))
+diff --git a/tools/delegate_learner.py b/tools/delegate_learner.py
+new file mode 100644
+index 000000000..d40623573
+--- /dev/null
++++ b/tools/delegate_learner.py
+@@ -0,0 +1,459 @@
++"""
++delegate_learner — Context Persistence Bridge: Layer 2 (Delegation).
++
++Học và lưu trữ patterns về delegation — gồm OpenCode skills usage,
++context quality, task types, success rates. Dùng để recommend cách
++delegate task cho OpenCode tốt hơn.
++
++Categories tracked:
++  - task_type:       loại task (code, review, research, bugfix, feature, refactor)
++  - skill_used:      OpenCode skill sử dụng (ag:brainstorm-first, ag:scout, etc.)
++  - context_quality: chất lượng context cung cấp (good, medium, poor)
++  - success:         thành công/thất bại
++  - tool_used:       tool được dùng (opencode cli, gitnexus, v.v.)
++  - duration:        thời gian task
++
++Schema:
++  DelegationRecord {
++    id, timestamp, user_message, task_type, skill_used,
++    context_provided, context_quality, tool_used, success,
++    duration_seconds, outcome_summary, tags
++  }
++"""
++
++import json
++import logging
++import re
++import sqlite3
++import time
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++from hermes_constants import get_hermes_home
++
++logger = logging.getLogger(__name__)
++
++# ── Paths ──────────────────────────────────────────────────────────────────
++
++DELEGATE_DIR: Path = get_hermes_home() / "delegate_learner"
++DELEGATE_DB: Path = DELEGATE_DIR / "delegations.db"
++
++TASK_TYPES: frozenset = frozenset({
++    "code", "review", "research", "bugfix", "feature", "refactor",
++    "config", "test", "docs", "deploy", "analysis", "other",
++})
++
++SKILL_NAMES: frozenset = frozenset({
++    "ag:brainstorm-first", "ag:scout", "ag:code-review",
++    "ag:refactor", "ag:deploy", "ag:test", "ag:docs",
++})
++
++TOOLS: frozenset = frozenset({
++    "opencode", "gitnexus", "hermes", "terminal", "docker",
++})
++
++
++# ── Schema ──────────────────────────────────────────────────────────────────
++
++@dataclass
++class DelegationRecord:
++    id: Optional[int] = None
++    timestamp: float = 0.0
++    user_message: str = ""
++    task_type: str = "other"
++    skill_used: str = ""
++    context_provided: str = ""
++    context_quality: str = "medium"  # good / medium / poor
++    tool_used: str = ""
++    success: bool = True
++    duration_seconds: Optional[float] = None
++    outcome_summary: str = ""
++    tags: List[str] = field(default_factory=list)
++
++
++# ── Patterns ───────────────────────────────────────────────────────────────
++
++# Detect task types from message
++_TASK_PATTERNS: List[tuple] = [
++    (re.compile(r"(fix|sua|bug|lỗi|error|hotfix)", re.IGNORECASE), "bugfix"),
++    (re.compile(r"(feature|tính năng|thêm|add|new)", re.IGNORECASE), "feature"),
++    (re.compile(r"(refactor|tái cấu trúc|clean|dọn)", re.IGNORECASE), "refactor"),
++    (re.compile(r"(review|code review|đánh giá)", re.IGNORECASE), "review"),
++    (re.compile(r"(test|unit test|integration)", re.IGNORECASE), "test"),
++    (re.compile(r"(deploy|release|publish|triển khai)", re.IGNORECASE), "deploy"),
++    (re.compile(r"(research|nghiên cứu|tìm hiểu|investigate)", re.IGNORECASE), "research"),
++    (re.compile(r"(config|cài đặt|setup|thiết lập)", re.IGNORECASE), "config"),
++    (re.compile(r"(doc|docs|document|tài liệu)", re.IGNORECASE), "docs"),
++    (re.compile(r"(analysis|analyze|phân tích|eda)", re.IGNORECASE), "analysis"),
++    (re.compile(r"(implement|code|viết|write)", re.IGNORECASE), "code"),
++]
++
++# Detect skills used
++_SKILL_PATTERNS: List[tuple] = [
++    (re.compile(r"ag:brainstorm", re.IGNORECASE), "ag:brainstorm-first"),
++    (re.compile(r"ag:scout", re.IGNORECASE), "ag:scout"),
++    (re.compile(r"ag:code.review", re.IGNORECASE), "ag:code-review"),
++    (re.compile(r"ag:refactor", re.IGNORECASE), "ag:refactor"),
++    (re.compile(r"ag:deploy", re.IGNORECASE), "ag:deploy"),
++    (re.compile(r"ag:test", re.IGNORECASE), "ag:test"),
++    (re.compile(r"ag:docs", re.IGNORECASE), "ag:docs"),
++]
++
++# Detect tools referenced
++_TOOL_PATTERNS: List[tuple] = [
++    (re.compile(r"opencode", re.IGNORECASE), "opencode"),
++    (re.compile(r"gitnexus", re.IGNORECASE), "gitnexus"),
++    (re.compile(r"hermes", re.IGNORECASE), "hermes"),
++    (re.compile(r"git", re.IGNORECASE), "git"),
++    (re.compile(r"docker", re.IGNORECASE), "docker"),
++]
++
++# Detect context quality
++_CONTEXT_QUALITY: List[tuple] = [
++    (re.compile(r"/add-context|context.*đầy đủ|full.*context|clear.*requirement", re.IGNORECASE), "good"),
++    (re.compile(r"thiếu.*context|không rõ|ambiguous|unclear", re.IGNORECASE), "poor"),
++]
++
++
++# ── DB ──────────────────────────────────────────────────────────────────────
++
++class DelegateLearner:
++    """SQLite store for delegation patterns."""
++
++    def __init__(self, db_path: Optional[Path] = None) -> None:
++        self._db_path = db_path or DELEGATE_DB
++        self._ensure_dirs()
++        self._init_db()
++
++    def _ensure_dirs(self) -> None:
++        self._db_path.parent.mkdir(parents=True, exist_ok=True)
++
++    def _get_conn(self) -> sqlite3.Connection:
++        conn = sqlite3.connect(str(self._db_path))
++        conn.row_factory = sqlite3.Row
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("PRAGMA synchronous=NORMAL")
++        return conn
++
++    def _init_db(self) -> None:
++        with self._get_conn() as conn:
++            conn.executescript("""
++                CREATE TABLE IF NOT EXISTS delegations (
++                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
++                    timestamp       REAL    NOT NULL,
++                    user_message    TEXT    DEFAULT '',
++                    task_type       TEXT    DEFAULT 'other',
++                    skill_used      TEXT    DEFAULT '',
++                    context_provided TEXT   DEFAULT '',
++                    context_quality TEXT    DEFAULT 'medium',
++                    tool_used       TEXT    DEFAULT '',
++                    success         INTEGER DEFAULT 1,
++                    duration_seconds REAL   DEFAULT NULL,
++                    outcome_summary TEXT    DEFAULT '',
++                    tags            TEXT    DEFAULT '[]'
++                );
++
++                CREATE INDEX IF NOT EXISTS idx_del_task
++                    ON delegations(task_type);
++                CREATE INDEX IF NOT EXISTS idx_del_skill
++                    ON delegations(skill_used);
++                CREATE INDEX IF NOT EXISTS idx_del_success
++                    ON delegations(success);
++            """)
++
++    @staticmethod
++    def _row_to_rec(row: sqlite3.Row) -> Optional[DelegationRecord]:
++        try:
++            return DelegationRecord(
++                id=row["id"],
++                timestamp=row["timestamp"],
++                user_message=row["user_message"],
++                task_type=row["task_type"],
++                skill_used=row["skill_used"],
++                context_provided=row["context_provided"],
++                context_quality=row["context_quality"],
++                tool_used=row["tool_used"],
++                success=bool(row["success"]),
++                duration_seconds=row["duration_seconds"],
++                outcome_summary=row["outcome_summary"],
++                tags=json.loads(row["tags"]) if row["tags"] else [],
++            )
++        except Exception as e:
++            logger.warning("Failed to parse row: %s", e)
++            return None
++
++    def add(self, rec: DelegationRecord) -> int:
++        now = time.time()
++        with self._get_conn() as conn:
++            cur = conn.execute(
++                """INSERT INTO delegations
++                   (timestamp, user_message, task_type, skill_used,
++                    context_provided, context_quality, tool_used,
++                    success, duration_seconds, outcome_summary, tags)
++                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++                (rec.timestamp or now, rec.user_message[:500],
++                 rec.task_type, rec.skill_used,
++                 rec.context_provided[:500], rec.context_quality,
++                 rec.tool_used, int(rec.success),
++                 rec.duration_seconds, rec.outcome_summary[:500],
++                 json.dumps(rec.tags)),
++            )
++            return cur.lastrowid or 0
++
++    def list(self, limit: int = 20) -> List[DelegationRecord]:
++        with self._get_conn() as conn:
++            rows = conn.execute(
++                "SELECT * FROM delegations ORDER BY timestamp DESC LIMIT ?",
++                (limit,),
++            ).fetchall()
++            return [self._row_to_rec(r) for r in rows if self._row_to_rec(r)]
++
++    def stats(self) -> Dict[str, Any]:
++        with self._get_conn() as conn:
++            total = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
++            by_type = conn.execute(
++                "SELECT task_type, COUNT(*) as c FROM delegations GROUP BY task_type ORDER BY c DESC"
++            ).fetchall()
++            by_skill = conn.execute(
++                "SELECT skill_used, COUNT(*) as c FROM delegations WHERE skill_used != '' GROUP BY skill_used ORDER BY c DESC"
++            ).fetchall()
++            success_rate = conn.execute(
++                "SELECT AVG(success) FROM delegations"
++            ).fetchone()[0] or 0.0
++            by_tool = conn.execute(
++                "SELECT tool_used, COUNT(*) as c FROM delegations WHERE tool_used != '' GROUP BY tool_used ORDER BY c DESC"
++            ).fetchall()
++            return {
++                "total": total,
++                "success_rate": round(success_rate * 100, 1),
++                "by_task_type": {r["task_type"]: r["c"] for r in by_type},
++                "by_skill": {r["skill_used"]: r["c"] for r in by_skill},
++                "by_tool": {r["tool_used"]: r["c"] for r in by_tool},
++            }
++
++    def analyze(self) -> str:
++        """Generate delegation insights/recommendations."""
++        s = self.stats()
++        if s["total"] == 0:
++            return "No delegation data yet."
++
++        lines = ["📊 Delegation Pattern Analysis", ""]
++
++        # Overall
++        lines.append(f"Total delegations: {s['total']}")
++        lines.append(f"Success rate: {s['success_rate']}%")
++        lines.append("")
++
++        # Best tools
++        if s["by_tool"]:
++            lines.append("=== Tool Usage ===")
++            for tool, count in sorted(s["by_tool"].items(), key=lambda x: -x[1]):
++                lines.append(f"  {tool}: {count}x")
++            lines.append("")
++
++        # Best skills
++        if s["by_skill"]:
++            lines.append("=== OpenCode Skills ===")
++            for skill, count in sorted(s["by_skill"].items(), key=lambda x: -x[1]):
++                lines.append(f"  {skill}: {count}x")
++            lines.append("")
++
++        # Task distribution
++        if s["by_task_type"]:
++            lines.append("=== Task Types ===")
++            for ttype, count in sorted(s["by_task_type"].items(), key=lambda x: -x[1]):
++                lines.append(f"  {ttype}: {count}x")
++            lines.append("")
++
++        # Recommendations
++        lines.append("=== Recommendations ===")
++        if s["success_rate"] < 80:
++            lines.append("⚠️ Success rate <80%. Consider improving context quality.")
++        if "opencode" not in s["by_tool"]:
++            lines.append("💡 Consider using OpenCode for code tasks.")
++        if "ag:scout" in s["by_skill"]:
++            lines.append("✅ ag:scout is active — good for repo context gathering.")
++        if "ag:brainstorm-first" in s["by_skill"]:
++            lines.append("✅ Brainstorm-first helps structure thinking before coding.")
++        if "gitnexus" in s["by_tool"]:
++            lines.append("✅ GitNexus provides code indexing — use for symbol-aware delegation.")
++
++        return "\n".join(lines)
++
++
++    # ── Extraction ──────────────────────────────────────────────────────────
++
++    def extract_from_message(self, user_message: str, success: bool = True,
++                             outcome: str = "") -> Optional[DelegationRecord]:
++        """Extract delegation info from a message."""
++        text = user_message.strip()
++        if not text:
++            return None
++        text_lower = text.lower()
++
++        # Detect task type
++        task_type = "other"
++        for pat, ttype in _TASK_PATTERNS:
++            if pat.search(text_lower):
++                task_type = ttype
++                break
++
++        # Detect skill
++        skill_used = ""
++        for pat, skill in _SKILL_PATTERNS:
++            if pat.search(text_lower):
++                skill_used = skill
++                break
++
++        # Detect tool
++        tool_used = ""
++        for pat, tool in _TOOL_PATTERNS:
++            if pat.search(text_lower):
++                tool_used = tool
++                break
++
++        # Detect context quality
++        context_quality = "medium"
++        for pat, quality in _CONTEXT_QUALITY:
++            if pat.search(text_lower):
++                context_quality = quality
++                break
++
++        return DelegationRecord(
++            timestamp=time.time(),
++            user_message=text[:300],
++            task_type=task_type,
++            skill_used=skill_used,
++            context_provided=text[:200],
++            context_quality=context_quality,
++            tool_used=tool_used,
++            success=success,
++            outcome_summary=outcome,
++            tags=[task_type, tool_used] if tool_used else [task_type],
++        )
++
++
++# ── Module-level helpers ───────────────────────────────────────────────────
++
++_learner: Optional[DelegateLearner] = None
++
++
++def _get_learner() -> DelegateLearner:
++    global _learner
++    if _learner is None:
++        _learner = DelegateLearner()
++    return _learner
++
++
++def delegate_tool(action: str = "stats", message: str = "",
++                  success: bool = True, outcome: str = "") -> str:
++    """Track and analyze delegation patterns."""
++    learner = _get_learner()
++    try:
++        if action == "stats":
++            return learner.analyze()
++
++        elif action == "list":
++            recs = learner.list(limit=20)
++            if not recs:
++                return "📭 No delegation records."
++            lines = ["📋 Recent Delegations"]
++            for r in recs:
++                status = "✅" if r.success else "❌"
++                lines.append(
++                    f"  {status} [{r.task_type}] {r.skill_used or '—'} "
++                    f"| {r.tool_used or '—'} | {r.context_quality}"
++                )
++            return "\n".join(lines)
++
++        elif action == "record" and message:
++            rec = learner.extract_from_message(message, success=success, outcome=outcome)
++            if rec:
++                rid = learner.add(rec)
++                return f"✅ Recorded delegation #{rid}: {rec.task_type} via {rec.tool_used or '—'} ({rec.context_quality})"
++            return "⚠️ Could not extract delegation info."
++
++        elif action == "learn":
++            # Run pattern analysis and sync to vault + memory
++            analysis = learner.analyze()
++            try:
++                from tools.observation_vault import _get_vault, Observation
++                vault = _get_vault()
++                vault.add(Observation(
++                    category="delegate",
++                    content=f"Delegation analysis: {learner.stats()['total']} records, {learner.stats()['success_rate']}% success",
++                    context_hint="delegation stats",
++                    confidence=0.7,
++                    source="delegate_learner",
++                    tags=["delegation", "analysis"],
++                    created_at=time.time(),
++                    updated_at=time.time(),
++                ))
++            except Exception:
++                pass
++            return analysis
++
++        else:
++            return (
++                "📋 Delegate Learner\n"
++                "  Actions: stats (default), list, record <message>, learn"
++            )
++
++    except Exception as e:
++        logger.exception("delegate_tool error")
++        return f"Error: {e}"
++
++
++# ── Registry ───────────────────────────────────────────────────────────────
++
++from tools.registry import registry
++
++registry.register(
++    name="delegate_tool",
++    toolset="hermes",
++    schema={
++        "type": "object",
++        "properties": {
++            "action": {
++                "type": "string",
++                "enum": ["stats", "list", "record", "learn"],
++                "description": "stats (analysis), list (recent), record <message> (track delegation), learn (full analysis)",
++                "default": "stats",
++            },
++            "message": {
++                "type": "string",
++                "description": "User message or delegation description for record action",
++                "default": "",
++            },
++            "outcome": {
++                "type": "string",
++                "description": "Outcome summary for record action",
++                "default": "",
++            },
++        },
++        "required": ["action"],
++    },
++    handler=lambda args, **kw: delegate_tool(
++        action=args.get("action", "stats"),
++        message=args.get("message", ""),
++        success=args.get("success", True),
++        outcome=args.get("outcome", ""),
++    ),
++    emoji="📋",
++)
++
++
++if __name__ == "__main__":
++    import sys
++    learner = _get_learner()
++    if len(sys.argv) > 1 and sys.argv[1] == "seed":
++        pass
++    elif len(sys.argv) > 1 and sys.argv[1] == "stats":
++        print(learner.analyze())
++    elif len(sys.argv) > 1 and sys.argv[1] == "list":
++        recs = learner.list()
++        for r in recs:
++            print(f"  [{r.id}] {r.task_type} | skill={r.skill_used} | tool={r.tool_used} | {'✅' if r.success else '❌'}")
++    else:
++        print(learner.analyze())
+diff --git a/tools/observation_vault.py b/tools/observation_vault.py
+new file mode 100644
+index 000000000..96ca499e9
+--- /dev/null
++++ b/tools/observation_vault.py
+@@ -0,0 +1,639 @@
++"""
++observation_vault — Context Persistence: Layer 1 Vault.
++
++Auto-captures observations from user interactions into a SQLite + FTS5 vault.
++Observations are tagged by category, scored by confidence, and sync'd to
++both the built-in memory tool and Hindsight (if available).
++
++Categories:
++  - language:    ngôn ngữ người dùng, dialect
++  - behavior:    thói quen, cách yêu cầu
++  - convention:  quy ước code, naming
++  - preference:  sở thích, style
++  - workflow:    quy trình work
++  - environment: thông tin môi trường/máy
++  - pattern:     pattern code/arch lặp lại
++  - feedback:    phản hồi, correction
++  - delegate:    delegate pattern
++
++Architecture:
++  process_message() → extract → vault (SQLite + FTS5)
++  get_observations() → inject into context
++  sync_to_memory()  → bridge to built-in memory tool
++  sync_to_hindsight() → bridge to Hindsight PG graph
++"""
++
++import json
++import logging
++import re
++import sqlite3
++import time
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any, Dict, List, Optional, Tuple, Set
++
++from hermes_constants import get_hermes_home
++
++logger = logging.getLogger(__name__)
++
++# ── Paths ──────────────────────────────────────────────────────────────────
++
++OBSERVE_DIR: Path = get_hermes_home() / "observation_vault"
++OBSERVE_DB: Path = OBSERVE_DIR / "observations.db"
++
++# ── Categories ──────────────────────────────────────────────────────────────
++
++CATEGORIES: Set[str] = frozenset({
++    "language", "behavior", "convention", "preference",
++    "workflow", "environment", "pattern", "feedback", "delegate",
++})
++
++# Stopwords for FTS5 query construction
++_STOPWORDS: Set[str] = frozenset({
++    "cho", "cua", "voi", "giup", "toi", "cac", "mot",
++    "the", "and", "for", "that", "this", "with", "have",
++    "khong", "neu", "khi", "cai", "hay", "vao", "lam",
++    "duoc", "ban", "may", "tao", "no", "la",
++})
++
++
++# ── Schema ──────────────────────────────────────────────────────────────────
++
++@dataclass
++class Observation:
++    id: Optional[int] = None
++    category: str = "pattern"
++    content: str = ""
++    context_hint: str = ""
++    confidence: float = 0.5
++    source: str = "extract"
++    source_message: str = ""
++    tags: List[str] = field(default_factory=list)
++    created_at: float = 0.0
++    updated_at: float = 0.0
++    active: bool = True
++    expiry: Optional[float] = None
++
++
++# ── Keywords / Patterns (NL) ──────────────────────────────────────────────
++
++_LANG_PATTERNS: List[Tuple[re.Pattern, str]] = [
++    (re.compile(r"(tôi|tao|mình|toi)\s+(nói|bảo|dùng|xài|muốn|thích|cần|thấy|nghĩ|biết|hieu)", re.IGNORECASE), "behavior"),
++    (re.compile(r"(dung|xai|su\s?dung|chay)\s+\S+", re.IGNORECASE), "preference"),
++    (re.compile(r"(khong|dung|chua|ko|k)\s+(dung|xai|nen|can|thich|muon)", re.IGNORECASE), "preference"),
++    (re.compile(r"(lan sau|tu gio|tu bay gio|always|luon|từ nay)", re.IGNORECASE), "behavior"),
++    (re.compile(r"(chi|prefer|chỉ|thich|thích|ưu tiên)", re.IGNORECASE), "preference"),
++    (re.compile(r"(nhớ|lưu ý|note|remember|lưu|ghi|save)", re.IGNORECASE), "behavior"),
++    (re.compile(r"(fix|sửa|lỗi|bug|lỗi|error|sai)", re.IGNORECASE), "feedback"),
++    (re.compile(r"(git|branch|commit|push|pull|merge|pr)", re.IGNORECASE), "workflow"),
++    (re.compile(r"(code|file|class|function|def|import|tool)", re.IGNORECASE), "pattern"),
++    (re.compile(r"(docker|server|port|config|env|api|endpoint)", re.IGNORECASE), "environment"),
++    (re.compile(r"(delegate|subagent|child|worker|task)", re.IGNORECASE), "delegate"),
++]
++
++_BEHAVIOR_PATTERNS: List[Tuple[re.Pattern, str, str]] = [
++    (re.compile(r"(dùng|xài|su\s?dung|chay)\s+(\S+)"), "preference", "tool preference"),
++    (re.compile(r"(không dùng|không xài|đừng dùng)\s+(\S+)"), "preference", "avoidance"),
++    (re.compile(r"(lần sau|từ giờ|always|luôn)\s+(.+?)(nhé|nghe|\.)"), "behavior", "permanent"),
++    (re.compile(r"(chỉ|prefer|prefer dùng|ưu tiên)\s+(.+?)(thôi|\.)"), "preference", "preference"),
++    (re.compile(r"(anh|bạn|mày|ông)\s+(.+?)(dùng|chạy|vào|lấy|copy)"), "behavior", "instruction"),
++    (re.compile(r"(phải|can|must|need|cần)\s+(.+?)(cho|để|khi|thì)"), "behavior", "requirement"),
++]
++
++
++# ── DB ──────────────────────────────────────────────────────────────────────
++
++class ObservationVault:
++    """SQLite + FTS5 vault for observations."""
++
++    def __init__(self, db_path: Optional[Path] = None) -> None:
++        self._db_path = db_path or OBSERVE_DB
++        self._ensure_dirs()
++        self._init_db()
++
++    # -- Private helpers ------------------------------------------------------
++
++    def _ensure_dirs(self) -> None:
++        self._db_path.parent.mkdir(parents=True, exist_ok=True)
++
++    def _get_conn(self) -> sqlite3.Connection:
++        conn = sqlite3.connect(str(self._db_path))
++        conn.row_factory = sqlite3.Row
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("PRAGMA synchronous=NORMAL")
++        return conn
++
++    def _init_db(self) -> None:
++        with self._get_conn() as conn:
++            conn.executescript("""
++                CREATE TABLE IF NOT EXISTS observations (
++                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
++                    category    TEXT    NOT NULL DEFAULT 'pattern',
++                    content     TEXT    NOT NULL,
++                    context_hint TEXT   DEFAULT '',
++                    confidence  REAL    NOT NULL DEFAULT 0.5,
++                    source      TEXT    NOT NULL DEFAULT 'extract',
++                    source_message TEXT DEFAULT '',
++                    tags        TEXT    NOT NULL DEFAULT '[]',
++                    created_at  REAL    NOT NULL,
++                    updated_at  REAL    NOT NULL,
++                    active      INTEGER NOT NULL DEFAULT 1,
++                    expiry      REAL    DEFAULT NULL
++                );
++
++                CREATE INDEX IF NOT EXISTS idx_obs_active
++                    ON observations(active);
++                CREATE INDEX IF NOT EXISTS idx_obs_category
++                    ON observations(category);
++                CREATE INDEX IF NOT EXISTS idx_obs_confidence
++                    ON observations(confidence DESC);
++
++                CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts
++                    USING fts5(
++                        content, category, context_hint, tags,
++                        content='observations',
++                        content_rowid='id',
++                        tokenize='unicode61 remove_diacritics 2'
++                    );
++
++                CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
++                    INSERT INTO observations_fts(rowid, content, category, context_hint, tags)
++                    VALUES (new.id, new.content, new.category, new.context_hint, new.tags);
++                END;
++
++                CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
++                    INSERT INTO observations_fts(observations_fts, rowid, content, category, context_hint, tags)
++                    VALUES ('delete', old.id, old.content, old.category, old.context_hint, old.tags);
++                END;
++
++                CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
++                    INSERT INTO observations_fts(observations_fts, rowid, content, category, context_hint, tags)
++                    VALUES ('delete', old.id, old.content, old.category, old.context_hint, old.tags);
++                    INSERT INTO observations_fts(rowid, content, category, context_hint, tags)
++                    VALUES (new.id, new.content, new.category, new.context_hint, new.tags);
++                END;
++            """)
++
++    @staticmethod
++    def _row_to_obs(row: sqlite3.Row) -> Optional[Observation]:
++        try:
++            return Observation(
++                id=row["id"],
++                category=row["category"],
++                content=row["content"],
++                context_hint=row["context_hint"],
++                confidence=row["confidence"],
++                source=row["source"],
++                source_message=row["source_message"],
++                tags=json.loads(row["tags"]) if row["tags"] else [],
++                created_at=row["created_at"],
++                updated_at=row["updated_at"],
++                active=bool(row["active"]),
++                expiry=row["expiry"],
++            )
++        except Exception as e:
++            logger.warning("Failed to parse row: %s", e)
++            return None
++
++    # -- CRUD -----------------------------------------------------------------
++
++    def add(self, obs: Observation) -> int:
++        now = time.time()
++        with self._get_conn() as conn:
++            cur = conn.execute(
++                """INSERT INTO observations
++                   (category, content, context_hint, confidence, source,
++                    source_message, tags, created_at, updated_at, active, expiry)
++                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++                (obs.category, obs.content, obs.context_hint, obs.confidence,
++                 obs.source, obs.source_message, json.dumps(obs.tags),
++                 obs.created_at or now, obs.updated_at or now,
++                 int(obs.active), obs.expiry),
++            )
++            return cur.lastrowid or 0
++
++    def update_confidence(self, obs_id: int, delta: float = 0.1) -> None:
++        with self._get_conn() as conn:
++            conn.execute(
++                "UPDATE observations SET confidence = MIN(1.0, MAX(0.1, confidence + ?)), updated_at = ? WHERE id = ?",
++                (delta, time.time(), obs_id),
++            )
++
++    def deactivate(self, obs_id: int) -> None:
++        with self._get_conn() as conn:
++            conn.execute(
++                "UPDATE observations SET active = 0, updated_at = ? WHERE id = ?",
++                (time.time(), obs_id),
++            )
++
++    def get(self, obs_id: int) -> Optional[Observation]:
++        with self._get_conn() as conn:
++            row = conn.execute(
++                "SELECT * FROM observations WHERE id = ?", (obs_id,)
++            ).fetchone()
++            return self._row_to_obs(row) if row else None
++
++    def list_active(self, category: Optional[str] = None, limit: int = 50) -> List[Observation]:
++        with self._get_conn() as conn:
++            if category and category in CATEGORIES:
++                rows = conn.execute(
++                    "SELECT * FROM observations WHERE active = 1 AND category = ? ORDER BY confidence DESC, updated_at DESC LIMIT ?",
++                    (category, limit),
++                ).fetchall()
++            else:
++                rows = conn.execute(
++                    "SELECT * FROM observations WHERE active = 1 ORDER BY confidence DESC, updated_at DESC LIMIT ?",
++                    (limit,),
++                ).fetchall()
++            return [self._row_to_obs(r) for r in rows if self._row_to_obs(r)]
++
++    def get_high_confidence(self, min_confidence: float = 0.3, limit: int = 30) -> List[Observation]:
++        with self._get_conn() as conn:
++            rows = conn.execute(
++                "SELECT * FROM observations WHERE active = 1 AND confidence >= ? ORDER BY confidence DESC, updated_at DESC LIMIT ?",
++                (min_confidence, limit),
++            ).fetchall()
++            return [self._row_to_obs(r) for r in rows if self._row_to_obs(r)]
++
++    def search(self, query: str, limit: int = 20) -> List[Observation]:
++        safe = re.sub(r"[^\w\s]", " ", query)
++        terms = [w for w in re.findall(r"\w{3,}", safe.lower()) if w not in _STOPWORDS]
++        if not terms:
++            return self.list_active(limit=limit)
++        fts_q = " OR ".join(terms[:8])
++        try:
++            with self._get_conn() as conn:
++                rows = conn.execute(
++                    """SELECT o.* FROM observations o
++                       JOIN observations_fts f ON o.id = f.rowid
++                       WHERE observations_fts MATCH ? AND o.active = 1
++                       ORDER BY o.confidence DESC, o.updated_at DESC
++                       LIMIT ?""",
++                    (fts_q, limit),
++                ).fetchall()
++                return [self._row_to_obs(r) for r in rows if self._row_to_obs(r)]
++        except sqlite3.OperationalError as e:
++            logger.warning("FTS5 search error: %s — falling back to LIKE", e)
++            # fallback: plain LIKE
++            like_q = f"%{query}%"
++            with self._get_conn() as conn:
++                rows = conn.execute(
++                    "SELECT * FROM observations WHERE active = 1 AND (content LIKE ? OR context_hint LIKE ?) ORDER BY confidence DESC LIMIT ?",
++                    (like_q, like_q, limit),
++                ).fetchall()
++                return [self._row_to_obs(r) for r in rows if self._row_to_obs(r)]
++
++    def match_for_context(self, goal: str = "", limit: int = 15) -> List[Observation]:
++        """Match observations relevant to a goal/message via FTS5."""
++        if goal:
++            return self.search(goal, limit=limit)
++        return self.get_high_confidence(limit=limit)
++
++    def stats(self) -> Dict[str, Any]:
++        with self._get_conn() as conn:
++            total = conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
++            active = conn.execute("SELECT COUNT(*) FROM observations WHERE active = 1").fetchone()[0]
++            by_cat = conn.execute(
++                "SELECT category, COUNT(*) as c FROM observations WHERE active = 1 GROUP BY category ORDER BY c DESC"
++            ).fetchall()
++            avg_conf = conn.execute(
++                "SELECT AVG(confidence) FROM observations WHERE active = 1"
++            ).fetchone()[0] or 0.0
++            return {
++                "total": total,
++                "active": active,
++                "by_category": {r["category"]: r["c"] for r in by_cat},
++                "avg_confidence": round(avg_conf, 2),
++            }
++
++    # -- Extraction ----------------------------------------------------------
++
++    def _find_similar(self, content: str, threshold: float = 0.7) -> Optional[Observation]:
++        """Check if a similar observation already exists (simple substring match)."""
++        with self._get_conn() as conn:
++            rows = conn.execute(
++                "SELECT * FROM observations WHERE active = 1 AND ? LIKE '%' || substr(content, 1, 40) || '%' LIMIT 5",
++                (content[:80],),
++            ).fetchall()
++            for r in rows:
++                obs = self._row_to_obs(r)
++                if obs and obs.content and (
++                    obs.content[:30].strip().lower() == content[:30].strip().lower()
++                    or content.lower().startswith(obs.content[:20].lower())
++                ):
++                    return obs
++        return None
++
++    def _extract_language_obs(self, text: str, text_lower: str) -> Optional[Observation]:
++        """Detect language preferences."""
++        vi_markers = sum(1 for w in ["tôi", "tao", "mày", "nó", "của", "với", "cho", "được", "không", "rồi", "này", "nhé", "đi"] if w in text_lower)
++        en_markers = sum(1 for w in ["the", "is", "are", "was", "were", "have", "has", "been", "will", "would", "could", "should", "can", "may"] if w in text_lower)
++        if vi_markers > en_markers * 2 and vi_markers >= 3:
++            return Observation(
++                category="language",
++                content="Người dùng nói tiếng Việt, code-switch tiếng Anh. Trả lời bằng tiếng Việt, giữ thuật ngữ kỹ thuật bằng tiếng Anh.",
++                context_hint="Ngôn ngữ giao tiếp",
++                confidence=0.9 if vi_markers > 5 else 0.7,
++                source="extract",
++                tags=["language", "vietnamese"],
++                created_at=time.time(),
++                updated_at=time.time(),
++            )
++        return None
++
++    def _extract_behavior_obs(self, text: str, text_lower: str) -> Optional[Observation]:
++        """Extract behavior/preference observations from text."""
++        now = time.time()
++        for pat, cat, hint in _BEHAVIOR_PATTERNS:
++            m = pat.search(text_lower)
++            if m:
++                groups = m.groups()
++                content = text[m.start():m.end()][:120]
++                return Observation(
++                    category=cat,
++                    content=content.strip(),
++                    context_hint=hint,
++                    confidence=0.7,
++                    source="extract",
++                    tags=[cat, hint.replace(" ", "_")],
++                    created_at=now,
++                    updated_at=now,
++                )
++        return None
++
++    def process_message(self, user_message: str) -> List[int]:
++        """Process a user message and extract observations.
++        Returns list of new observation IDs.
++        """
++        new_ids: List[int] = []
++        text = user_message.strip()
++        if not text:
++            return new_ids
++        text_lower = text.lower()
++
++        # Language
++        lang = self._extract_language_obs(text, text_lower)
++        if lang:
++            existing = self._find_similar(lang.content)
++            if existing:
++                self.update_confidence(existing.id, delta=0.15)
++            else:
++                new_ids.append(self.add(lang))
++
++        # Behavior / Preference
++        behavior = self._extract_behavior_obs(text, text_lower)
++        if behavior:
++            existing = self._find_similar(behavior.content)
++            if existing:
++                self.update_confidence(existing.id, delta=0.15)
++            else:
++                new_ids.append(self.add(behavior))
++
++        # Keyword-based extraction
++        for pat, cat in _LANG_PATTERNS:
++            if pat.search(text_lower):
++                # Check if there's already relevant observations for this category
++                existing_obs = self.list_active(category=cat, limit=3)
++                if existing_obs and any(len(o.content) > 20 for o in existing_obs):
++                    continue  # already have good observations in this category
++                # Extract a snippet
++                m = pat.search(text)
++                if m:
++                    start = max(0, m.start() - 30)
++                    end = min(len(text), m.end() + 50)
++                    snippet = text[start:end].strip()
++                    obs = Observation(
++                        category=cat,
++                        content=snippet[:200],
++                        context_hint=f"auto-extracted: {cat}",
++                        confidence=0.4,
++                        source="extract",
++                        tags=[cat],
++                        created_at=time.time(),
++                        updated_at=time.time(),
++                    )
++                    new_ids.append(self.add(obs))
++                break
++
++        return new_ids
++
++    # -- Formatting -----------------------------------------------------------
++
++    def format_for_injection(self, limit: int = 20) -> str:
++        """Format observations for injecting into prompt context."""
++        obs_list = self.get_high_confidence(min_confidence=0.3, limit=limit)
++        if not obs_list:
++            return ""
++
++        by_cat: Dict[str, List[Observation]] = {}
++        for obs in obs_list:
++            by_cat.setdefault(obs.category, []).append(obs)
++
++        lines = ["📓 **Observation Vault — Learned Patterns**"]
++        cat_order = ["language", "behavior", "feedback", "preference", "convention", "workflow", "pattern", "environment", "delegate"]
++        for cat in cat_order:
++            if cat not in by_cat:
++                continue
++            obs = by_cat[cat]
++            if not obs:
++                continue
++            lines.append(f"\n### {cat.title()}")
++            for o in obs[:5]:
++                conf_str = f" [{o.confidence:.0%}]" if o.confidence < 1.0 else ""
++                lines.append(f"- {o.content}{conf_str}")
++
++        return "\n".join(lines)
++
++
++# ── Module-level helpers ─────────────────────────────────────────────────────
++
++_vault: Optional[ObservationVault] = None
++
++
++def _get_vault() -> ObservationVault:
++    global _vault
++    if _vault is None:
++        _vault = ObservationVault()
++    return _vault
++
++
++def query_observations(
++    action: str = "list",
++    query: str = "",
++    category: str = "",
++    limit: int = 20,
++) -> str:
++    """Query the observation vault."""
++    vault = _get_vault()
++    try:
++        if action == "list" or action == "":
++            if category:
++                obs = vault.list_active(category=category, limit=limit)
++            else:
++                obs = vault.list_active(limit=limit)
++            if not obs:
++                return "📭 No observations in vault yet."
++
++            lines = [f"📓 Observation Vault ({len(obs)} active)"]
++            for o in obs:
++                tags_str = f" [{', '.join(o.tags[:3])}]" if o.tags else ""
++                lines.append(f"  - [{o.category}] {o.content[:100]} ({o.confidence:.0%}){tags_str}")
++            return "\n".join(lines)
++
++        elif action == "listhigh":
++            obs = vault.get_high_confidence(min_confidence=0.6, limit=limit)
++            if not obs:
++                return "📭 No high-confidence observations."
++            lines = [f"📓 High-Confidence Observations ({len(obs)})"]
++            for o in obs:
++                lines.append(f"  - [{o.category}] {o.content[:150]} ({o.confidence:.0%})")
++            return "\n".join(lines)
++
++        elif action == "search":
++            if not query:
++                return "⚠️ Need a search query."
++            obs = vault.search(query, limit=limit)
++            if not obs:
++                return f"🔍 No results for '{query}'."
++            lines = [f"🔍 Results for '{query}' ({len(obs)})"]
++            for o in obs:
++                lines.append(f"  - [{o.category}] {o.content[:120]} ({o.confidence:.0%})")
++            return "\n".join(lines)
++
++        elif action == "stats":
++            s = vault.stats()
++            lines = [
++                "📊 Vault Statistics",
++                f"  Total: {s['total']}",
++                f"  Active: {s['active']}",
++                f"  Avg confidence: {s['avg_confidence']}",
++            ]
++            if s["by_category"]:
++                lines.append("  By category:")
++                for cat, count in s["by_category"].items():
++                    lines.append(f"    - {cat}: {count}")
++            return "\n".join(lines)
++
++        elif action == "get":
++            try:
++                obs_id = int(query)
++                o = vault.get(obs_id)
++                if not o:
++                    return f"⚠️ No observation with id {obs_id}."
++                return (
++                    f"ID: {o.id}\n"
++                    f"Category: {o.category}\n"
++                    f"Content: {o.content}\n"
++                    f"Confidence: {o.confidence:.0%}\n"
++                    f"Context: {o.context_hint or '—'}\n"
++                    f"Source: {o.source}\n"
++                    f"Tags: {', '.join(o.tags)}\n"
++                    f"Active: {o.active}\n"
++                    f"Created: {o.created_at}\n"
++                )
++            except ValueError:
++                return f"⚠️ Invalid ID: {query}"
++
++        elif action == "process":
++            if not query:
++                return "⚠️ Need a message to process."
++            ids = vault.process_message(query)
++            if not ids:
++                return "📭 No new observations extracted from message."
++            return f"✅ Extracted {len(ids)} observation(s): {ids}"
++
++        elif action == "inject":
++            return vault.format_for_injection(limit=limit)
++
++        else:
++            return f"Unknown action: {action}. Available: list, listhigh, search, stats, get, process, inject"
++
++    except Exception as e:
++        logger.exception("query_observations error")
++        return f"❌ Error: {e}"
++
++
++# ── Registry ────────────────────────────────────────────────────────────────
++
++from tools.registry import registry, tool_error
++
++registry.register(
++    name="query_observations",
++    toolset="hermes",
++    schema={
++        "type": "object",
++        "properties": {
++            "action": {
++                "type": "string",
++                "enum": ["list", "listhigh", "search", "stats", "get", "process", "inject"],
++                "description": "list (active observations), listhigh (confidence >= 0.6), search <q>, stats, get <id>, process <message> (extract from text), inject (format for prompt)",
++                "default": "list",
++            },
++            "query": {
++                "type": "string",
++                "description": "Search keyword, observation ID, or message text to process",
++                "default": "",
++            },
++            "category": {
++                "type": "string",
++                "description": "Filter by category: language, behavior, convention, preference, workflow, environment, pattern, feedback, delegate",
++                "default": "",
++            },
++            "limit": {
++                "type": "integer",
++                "description": "Max results (default: 20)",
++                "default": 20,
++            },
++        },
++        "required": ["action"],
++    },
++    handler=lambda args, **kw: query_observations(
++        action=args.get("action", "list"),
++        query=args.get("query", ""),
++        category=args.get("category", ""),
++        limit=args.get("limit", 20),
++    ),
++    emoji="📓",
++)
++
++
++if __name__ == "__main__":
++    import sys
++    vault = _get_vault()
++    if len(sys.argv) > 1 and sys.argv[1] == "seed":
++        now = time.time()
++        seeds = [
++            Observation(category="language",
++                content="Preferred language is Vietnamese with English tech terms.",
++                context_hint="language", confidence=0.95,
++                source="seed", tags=["language", "vietnamese"], created_at=now, updated_at=now),
++            Observation(category="behavior",
++                content="Không tự ý shutdown gateway, chỉ dùng restart.",
++                context_hint="gateway", confidence=0.95,
++                source="seed", tags=["behavior", "gateway"], created_at=now, updated_at=now),
++            Observation(category="behavior",
++                content="Luôn full memory flush trước khi restart gateway.",
++                context_hint="pre-restart", confidence=0.9,
++                source="seed", tags=["behavior", "gateway"], created_at=now, updated_at=now),
++            Observation(category="preference",
++                content="Direct style — action over explanation. Fix it, don't report it.",
++                context_hint="communication", confidence=0.95,
++                source="seed", tags=["preference", "communication"], created_at=now, updated_at=now),
++            Observation(category="convention",
++                content="Code conventions: Python, tool/registry pattern, SQLite + FTS5 for persistence.",
++                context_hint="code style", confidence=0.9,
++                source="seed", tags=["convention", "python"], created_at=now, updated_at=now),
++            Observation(category="workflow",
++                content="Git workflow: feature branches, push, test then merge.",
++                context_hint="git", confidence=0.85,
++                source="seed", tags=["workflow", "git"], created_at=now, updated_at=now),
++        ]
++        for s in seeds:
++            vault.add(s)
++        print(f"Seeded {len(seeds)} observations.")
++    elif len(sys.argv) > 1 and sys.argv[1] == "stats":
++        print(json.dumps(vault.stats(), indent=2))
++    elif len(sys.argv) > 1 and sys.argv[1] == "inject":
++        print(vault.format_for_injection())
++    else:
++        print("Usage: python observation_vault.py [seed|stats|inject]")
+diff --git a/toolsets.py b/toolsets.py
+index f33be147e..77dab840d 100644
+--- a/toolsets.py
++++ b/toolsets.py
+@@ -71,6 +71,8 @@ _HERMES_CORE_TOOLS = [
+     "kanban_unblock",
+     # Computer use (macOS, gated on cua-driver being installed via check_fn)
+     "computer_use",
++    # Custom tools
++    "query_observations", "bridge_tool", "delegate_tool",
+ ]
+ 
+ # Webhook events may originate from untrusted third-party content (for example,
+-- 
+2.53.0.windows.2
+

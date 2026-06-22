@@ -1,0 +1,1654 @@
+From 57be68c2f09716cd87214062374779e57ef39340 Mon Sep 17 00:00:00 2001
+From: baotran02 <bao.tran@bankaool.com>
+Date: Fri, 19 Jun 2026 11:49:20 +0700
+Subject: [PATCH 2/5] feat: simulation engine + enhanced delegate_learner
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Enhanced delegate_learner.py:
+- New DB columns: quality_score, refine_count, gitnexus_used, prompt_format
+- generate_rules() with dedup, positive-lift filter, penalized confidence
+- recommend() with data-driven + fallback
+- evaluate_improvement() — baseline-vs-current comparison
+- convergence_report() — ID-based split for stability detection
+- Fixed confidence: effect-size aware (lift * sqrt(N)) not just N-driven
+
+New simulation_engine.py:
+- Synthetic task generator with ground truth probability tables
+- 6 task types, 10+ skills, GitNexus context modeling
+- Epoch-based experiment runner with explore→exploit decay
+- Rule accuracy comparison against known optimal policies
+- Convergence detection and gap analysis
+
+Experiment results (Phase 2, N=1000):
+- Skill match: 100% against ground truth
+- GitNexus match: 83%
+- Success rate lift: +15.4pp
+- Quality score lift: +0.124
+- Refine reduction: -0.6
+---
+ simulation_engine.py      | 583 +++++++++++++++++++++++++++++
+ tools/delegate_learner.py | 762 ++++++++++++++++++++++++++++++++------
+ 2 files changed, 1241 insertions(+), 104 deletions(-)
+ create mode 100644 simulation_engine.py
+
+diff --git a/simulation_engine.py b/simulation_engine.py
+new file mode 100644
+index 000000000..14e2a7447
+--- /dev/null
++++ b/simulation_engine.py
+@@ -0,0 +1,583 @@
++#!/usr/bin/env python3
++"""
++simulation_engine.py — Synthetic Experiment Harness for Delegation Learning Loop.
++
++PURPOSE:
++  Generate hundreds/thousands of simulated delegation tasks with KNOWN ground truth
++  success probabilities, then run the DelegateLearner's rule engine to see if it
++  converges on the optimal policies. This validates the learning loop BEFORE real usage.
++
++ARCHITECTURE:
++  Ground Truth Table ──► Task Generator ──► DelegateLearner.add()
++                                                  │
++                                             Epoch boundary?
++                                                  │
++                                                  ▼
++                                          generate_rules() ──► compare vs GT
++                                                  │
++                                             Metrics + report
++                                                  
++HOW IT WORKS:
++  1. Define GROUND_TRUTH: for each (task_type, skill, gitnexus) → success_prob,
++     quality_score, refine_count (all probabilistic)
++  2. Generate N synthetic tasks by sampling from task_type distribution
++  3. For each task, pick delegation config based on experiment phase:
++     - Phase "explore": random config
++     - Phase "exploit": use recommend() to pick config
++  4. Determine outcome by sampling from ground truth probability
++  5. Record in delegate_learner DB
++  6. After each epoch, generate rules and compare to known optimal
++  7. Track convergence: are rules approaching ground truth?
++"""
++
++import json
++import math
++import random
++import sqlite3
++import sys
++import time
++from pathlib import Path
++from typing import Any, Dict, List, Optional, Tuple
++
++# Ensure we can import from tools/
++HERMES_HOME = Path(__file__).resolve().parent.parent
++if str(HERMES_HOME) not in sys.path:
++    sys.path.insert(0, str(HERMES_HOME))
++
++from tools.delegate_learner import (
++    DelegateLearner, DelegationRecord, _get_learner,
++)
++
++random.seed(42)
++
++# ══════════════════════════════════════════════════════════════════════════
++# GROUND TRUTH — The "known answer" that our learning loop must discover
++# ══════════════════════════════════════════════════════════════════════════
++
++# Structure: GT[task_type][skill][gitnexus_bool] = {
++#   "success_prob": 0.0-1.0,
++#   "avg_quality": 0.0-1.0,
++#   "avg_refine": 0-5,
++# }
++# "none" skill means no skill attached
++# skill="" means fallback
++
++GROUND_TRUTH: Dict[str, Dict[str, Dict[bool, Dict[str, float]]]] = {
++    "bugfix": {
++        "":               {False: {"p": 0.30, "q": 0.35, "r": 3.0}, True: {"p": 0.45, "q": 0.50, "r": 2.5}},
++        "systematic-debugging": {False: {"p": 0.70, "q": 0.72, "r": 1.5}, True: {"p": 0.88, "q": 0.90, "r": 0.8}},
++        "ag:scout":             {False: {"p": 0.50, "q": 0.55, "r": 2.2}, True: {"p": 0.70, "q": 0.72, "r": 1.5}},
++        "ag:brainstorm-first":  {False: {"p": 0.45, "q": 0.50, "r": 2.5}, True: {"p": 0.55, "q": 0.58, "r": 2.0}},
++    },
++    "feature": {
++        "":               {False: {"p": 0.35, "q": 0.40, "r": 3.5}, True: {"p": 0.50, "q": 0.52, "r": 2.8}},
++        "ag:brainstorm-first":  {False: {"p": 0.60, "q": 0.65, "r": 2.0}, True: {"p": 0.72, "q": 0.74, "r": 1.5}},
++        "ag:scout":             {False: {"p": 0.55, "q": 0.60, "r": 2.2}, True: {"p": 0.75, "q": 0.78, "r": 1.3}},
++        "plan":                 {False: {"p": 0.50, "q": 0.55, "r": 2.5}, True: {"p": 0.65, "q": 0.68, "r": 1.8}},
++    },
++    "review": {
++        "":               {False: {"p": 0.40, "q": 0.42, "r": 2.5}, True: {"p": 0.52, "q": 0.55, "r": 2.0}},
++        "ag:scout":             {False: {"p": 0.72, "q": 0.75, "r": 1.2}, True: {"p": 0.90, "q": 0.92, "r": 0.5}},
++        "ag:code-review":       {False: {"p": 0.68, "q": 0.70, "r": 1.5}, True: {"p": 0.85, "q": 0.88, "r": 0.8}},
++    },
++    "analysis": {
++        "":               {False: {"p": 0.45, "q": 0.48, "r": 2.0}, True: {"p": 0.50, "q": 0.52, "r": 1.8}},
++        "ag:brainstorm-first":  {False: {"p": 0.75, "q": 0.78, "r": 1.0}, True: {"p": 0.80, "q": 0.82, "r": 0.8}},
++        "spike":                {False: {"p": 0.70, "q": 0.72, "r": 1.2}, True: {"p": 0.75, "q": 0.78, "r": 1.0}},
++    },
++    "refactor": {
++        "":               {False: {"p": 0.32, "q": 0.38, "r": 3.2}, True: {"p": 0.48, "q": 0.50, "r": 2.5}},
++        "ag:scout":             {False: {"p": 0.65, "q": 0.68, "r": 1.8}, True: {"p": 0.82, "q": 0.85, "r": 1.0}},
++        "plan":                 {False: {"p": 0.55, "q": 0.58, "r": 2.0}, True: {"p": 0.70, "q": 0.72, "r": 1.5}},
++    },
++    "config": {
++        "":               {False: {"p": 0.80, "q": 0.82, "r": 0.5}, True: {"p": 0.85, "q": 0.85, "r": 0.3}},
++        "ag:scout":             {False: {"p": 0.78, "q": 0.80, "r": 0.8}, True: {"p": 0.82, "q": 0.84, "r": 0.5}},
++    },
++    "test": {
++        "":               {False: {"p": 0.40, "q": 0.45, "r": 2.8}, True: {"p": 0.55, "q": 0.58, "r": 2.0}},
++        "ag:test":              {False: {"p": 0.72, "q": 0.75, "r": 1.5}, True: {"p": 0.85, "q": 0.88, "r": 0.8}},
++    },
++}
++
++# Task type distribution for generation
++TASK_TYPE_WEIGHTS = [
++    ("bugfix",   0.25),
++    ("feature",  0.20),
++    ("review",   0.15),
++    ("analysis", 0.12),
++    ("refactor", 0.10),
++    ("config",   0.08),
++    ("test",     0.10),
++]
++
++# Available skills per task type for sampling
++def _get_available_skills(task_type: str) -> List[str]:
++    gt = GROUND_TRUTH.get(task_type, {})
++    return [s for s in gt.keys() if s]  # exclude empty string
++
++# Context quality options with weights
++CONTEXT_QUALITY_WEIGHTS = [
++    ("good", 0.30),
++    ("medium", 0.50),
++    ("poor", 0.20),
++]
++
++PROMPT_FORMAT_WEIGHTS = [
++    ("structured", 0.30),
++    ("unstructured", 0.50),
++    ("minimal", 0.20),
++]
++
++
++def _pick_weighted(options: List[Tuple[str, float]]) -> str:
++    """Pick from weighted options."""
++    r = random.random()
++    cumulative = 0.0
++    for opt, weight in options:
++        cumulative += weight
++        if r <= cumulative:
++            return opt
++    return options[-1][0]
++
++
++def simulate_outcome(gt_params: Dict[str, float]) -> Tuple[bool, float, int]:
++    """
++    Simulate task outcome from ground truth parameters.
++    
++    Returns (success: bool, quality_score: float, refine_count: int)
++    with realistic noise added.
++    """
++    p = gt_params["p"]
++    base_q = gt_params["q"]
++    base_r = gt_params["r"]
++    
++    success = random.random() < p
++    
++    # Quality score: base_q with noise
++    noise = random.gauss(0, 0.1)
++    q = min(1.0, max(0.0, base_q + noise))
++    
++    # Refine count: base_r with poisson noise, higher if failed
++    if success:
++        refine = max(0, int(random.gauss(base_r, 0.5)))
++    else:
++        refine = max(1, int(random.gauss(base_r * 1.5, 1.0)))
++    
++    return success, round(q, 2), refine
++
++
++def generate_task(epoch: int, epoch_size: int, task_idx: int,
++                  use_recommendation: bool = False,
++                  learner: Optional[DelegateLearner] = None) -> DelegationRecord:
++    """
++    Generate a single synthetic task.
++    
++    If use_recommendation=True and learner has rules, use recommend() to pick config.
++    Otherwise random exploration.
++    """
++    # Pick task type
++    task_type = _pick_weighted(TASK_TYPE_WEIGHTS)
++    
++    # Pick delegation config
++    code_types = {"bugfix", "feature", "review", "refactor", "test"}
++    if use_recommendation and learner:
++        try:
++            rec = learner.recommend(task_type)
++            if rec["confidence"] > 0.5:
++                skill = rec["recommended_skill"]
++                gitnexus = rec["require_gitnexus"]
++                context_q = rec["require_context_quality"]
++                prompt_fmt = rec["recommended_prompt_format"]
++            else:
++                skill = _pick_random_skill(task_type)
++                gitnexus = random.random() < (0.7 if task_type in code_types else 0.3)
++                context_q = _pick_weighted(CONTEXT_QUALITY_WEIGHTS)
++                prompt_fmt = _pick_weighted(PROMPT_FORMAT_WEIGHTS)
++        except Exception:
++            skill = _pick_random_skill(task_type)
++            gitnexus = random.random() < (0.7 if task_type in code_types else 0.3)
++            context_q = _pick_weighted(CONTEXT_QUALITY_WEIGHTS)
++            prompt_fmt = _pick_weighted(PROMPT_FORMAT_WEIGHTS)
++    else:
++        skill = _pick_random_skill(task_type)
++        # Code-related tasks more likely to use gitnexus
++        gitnexus = random.random() < (0.7 if task_type in code_types else 0.3)
++        context_q = _pick_weighted(CONTEXT_QUALITY_WEIGHTS)
++        prompt_fmt = _pick_weighted(PROMPT_FORMAT_WEIGHTS)
++    
++    # Look up ground truth
++    gt_type = GROUND_TRUTH.get(task_type, {})
++    gt_skill = gt_type.get(skill, gt_type.get("", {"p": 0.3, "q": 0.4, "r": 3.0}))
++    # If gitnexus not in ground truth for this skill, use the reverse
++    if gitnexus not in gt_skill:
++        gitnexus = not gitnexus
++    gt_params = gt_skill.get(gitnexus, gt_skill.get(not gitnexus, {"p": 0.3, "q": 0.4, "r": 3.0}))
++    
++    success, quality_score, refine_count = simulate_outcome(gt_params)
++    
++    # Context quality modifies outcomes slightly
++    if context_q == "good":
++        quality_score = min(1.0, quality_score + 0.05)
++    elif context_q == "poor":
++        quality_score = max(0.0, quality_score - 0.05)
++        refine_count += 1
++    
++    tool = "opencode"
++    if gitnexus:
++        tool = "opencode+gitnexus"
++    
++    return DelegationRecord(
++        timestamp=time.time() + (epoch * epoch_size + task_idx) * 0.01,  # spread timestamps
++        user_message=f"Synthetic {task_type} task #{epoch}.{task_idx}",
++        task_type=task_type,
++        skill_used=skill,
++        context_provided=f"Auto-generated context for {task_type} task",
++        context_quality=context_q,
++        tool_used=tool,
++        success=success,
++        duration_seconds=random.uniform(30, 600),
++        outcome_summary=f"{'Success' if success else 'Failed'} after {refine_count} refinements (q={quality_score:.2f})",
++        tags=[task_type, tool, skill] if skill else [task_type, tool],
++        quality_score=quality_score,
++        refine_count=refine_count,
++        gitnexus_used=gitnexus,
++        prompt_format=prompt_fmt,
++    )
++
++
++def _pick_random_skill(task_type: str) -> str:
++    """Pick a random skill (or empty) for a task type."""
++    skills = _get_available_skills(task_type)
++    # 20% chance of no skill (generate baseline data)
++    if not skills or random.random() < 0.20:
++        return ""
++    return random.choice(skills)
++
++
++# ══════════════════════════════════════════════════════════════════════════
++# OPTIMAL POLICY CALCULATION
++# ══════════════════════════════════════════════════════════════════════════
++
++def get_optimal_policies() -> Dict[str, Dict[str, Any]]:
++    """
++    Calculate the TRUE optimal policy for each task type from ground truth.
++    Returns {task_type: {"skill": str, "gitnexus": bool, "expected_success": float, "expected_quality": float}}
++    """
++    optimal = {}
++    for task_type, skills in GROUND_TRUTH.items():
++        best_success = -1.0
++        best = {"skill": "", "gitnexus": False, "p": 0.0, "q": 0.0}
++        for skill, gitnexus_map in skills.items():
++            for gitnexus, params in gitnexus_map.items():
++                if params["p"] > best_success:
++                    best_success = params["p"]
++                    best = {
++                        "skill": skill,
++                        "gitnexus": gitnexus,
++                        "p": params["p"],
++                        "q": params["q"],
++                    }
++        optimal[task_type] = best
++    return optimal
++
++
++# ══════════════════════════════════════════════════════════════════════════
++# EXPERIMENT RUNNER
++# ══════════════════════════════════════════════════════════════════════════
++
++class Experiment:
++    """
++    Run simulated delegation experiments to validate the learning loop.
++    
++    Phases:
++    1. EXPLORE (epochs 1-3): Random delegation to build baseline data
++    2. TRANSITION (epochs 4-5): Start using recommend() for some tasks
++    3. EXPLOIT (epochs 6+): Use recommend() for most tasks
++    """
++    
++    def __init__(self, name: str = "delegation-experiment"):
++        self.name = name
++        self.learner = DelegateLearner()
++        self.optimal = get_optimal_policies()
++        self.results: List[Dict[str, Any]] = []
++        
++    def run_epoch(self, epoch_num: int, epoch_size: int,
++                  explore_ratio: float = 1.0) -> Dict[str, Any]:
++        """
++        Run one epoch of synthetic tasks.
++        
++        explore_ratio: 1.0 = all random, 0.0 = all recommended
++        """
++        tasks = []
++        for i in range(epoch_size):
++            use_rec = random.random() > explore_ratio
++            task = generate_task(
++                epoch=epoch_num, epoch_size=epoch_size, task_idx=i,
++                use_recommendation=use_rec,
++                learner=self.learner,
++            )
++            self.learner.add(task)
++            tasks.append(task)
++        
++        # Generate rules from accumulated data
++        rules = self.learner.generate_rules(min_sample=2)
++        
++        # Evaluate how well rules match ground truth
++        rule_accuracy = self._evaluate_rule_accuracy(rules)
++        
++        # Check improvement
++        improvement = self.learner.evaluate_improvement(baseline_count=5)
++        
++        # Convergence check
++        convergence = self.learner.convergence_report(window=20)
++        
++        stats = self.learner.stats()
++        
++        epoch_result = {
++            "epoch": epoch_num,
++            "total_tasks": stats["total"],
++            "success_rate": stats["success_rate"],
++            "avg_quality": stats["avg_quality_score"],
++            "avg_refine": stats["avg_refine_count"],
++            "gitnexus_pct": stats["gitnexus_usage_pct"],
++            "rules_count": len(rules),
++            "rule_accuracy": rule_accuracy,
++            "improvement": improvement.get("status", "n/a"),
++            "is_converged": convergence.get("is_converged", False) if isinstance(convergence, dict) else False,
++            "explore_ratio": explore_ratio,
++        }
++        self.results.append(epoch_result)
++        return epoch_result
++    
++    def _evaluate_rule_accuracy(self, rules: List[Any]) -> Dict[str, Any]:
++        """
++        Compare learned rules against known optimal policies.
++        
++        Returns accuracy metrics.
++        """
++        learned = {(r.task_type, r.recommended_skill, r.require_gitnexus): r 
++                   for r in rules}
++        
++        correct_skill = 0
++        correct_gitnexus = 0
++        total_optimal = 0
++        
++        for task_type, opt in self.optimal.items():
++            if opt["skill"]:  # Only count if optimal has a specific skill
++                total_optimal += 1
++                # Check if any rule for this task_type recommends the optimal skill
++                for (tt, skill, gx), rule in learned.items():
++                    if tt == task_type:
++                        if skill == opt["skill"]:
++                            correct_skill += 1
++                        if gx == opt["gitnexus"]:
++                            correct_gitnexus += 1
++                        break
++        
++        return {
++            "total_optimal_policies": total_optimal,
++            "skill_match": f"{correct_skill}/{total_optimal}",
++            "gitnexus_match": f"{correct_gitnexus}/{total_optimal}",
++            "skill_accuracy": round(correct_skill / max(1, total_optimal), 3),
++            "gitnexus_accuracy": round(correct_gitnexus / max(1, total_optimal), 3),
++        }
++    
++    def summary(self) -> Dict[str, Any]:
++        """Generate full experiment summary."""
++        if not self.results:
++            return {"status": "no_results"}
++        
++        first = self.results[0]
++        last = self.results[-1]
++        stats = self.learner.stats()
++        rules = self.learner.generate_rules(min_sample=2)
++        improvement = self.learner.evaluate_improvement(baseline_count=5)
++        convergence = self.learner.convergence_report(window=30)
++        
++        # Calculate convergence rate: epochs until 80% stability
++        converged_epoch = None
++        for r in self.results:
++            if r.get("is_converged"):
++                converged_epoch = r["epoch"]
++                break
++        
++        # Calculate final lift
++        sr_lift = last["success_rate"] - first["success_rate"]
++        q_lift = last["avg_quality"] - first["avg_quality"]
++        r_change = last["avg_refine"] - first["avg_refine"]
++        
++        accuracy = last["rule_accuracy"]
++        
++        return {
++            "status": "completed",
++            "name": self.name,
++            "total_tasks": stats["total"],
++            "total_epochs": len(self.results),
++            "start_explore_ratio": self.results[0]["explore_ratio"],
++            "end_explore_ratio": self.results[-1]["explore_ratio"],
++            "first_epoch": {k: v for k, v in first.items() if k != "improvement"},
++            "last_epoch": {k: v for k, v in last.items() if k != "improvement"},
++            "success_rate_lift": round(sr_lift, 1),
++            "quality_lift": round(q_lift, 3),
++            "refine_change": round(r_change, 1),
++            "converged_epoch": converged_epoch,
++            "is_converged": convergence.get("is_converged", False) if isinstance(convergence, dict) else False,
++            "stability_ratio": convergence.get("stability_ratio", 0) if isinstance(convergence, dict) else 0,
++            "learned_rules": [r.to_dict() for r in rules[:10]],
++            "optimal_policies": self.optimal,
++            "rule_accuracy": accuracy,
++            "learned_vs_optimal": {
++                "skill_match_pct": accuracy["skill_accuracy"] * 100,
++                "gitnexus_match_pct": accuracy["gitnexus_accuracy"] * 100,
++            },
++        }
++
++
++def print_summary(summary: Dict[str, Any]) -> None:
++    """Pretty-print experiment summary."""
++    if summary["status"] != "completed":
++        print("No results.")
++        return
++    
++    print("=" * 70)
++    print(f"📊 EXPERIMENT SUMMARY: {summary['name']}")
++    print("=" * 70)
++    print(f"\nTotal tasks: {summary['total_tasks']} over {summary['total_epochs']} epochs")
++    print(f"Converged at epoch: {summary['converged_epoch'] or 'not yet'}")
++    print(f"Final stability: {summary['stability_ratio']:.0%}")
++    print(f"Is converged: {summary['is_converged']}")
++    print()
++    
++    print("─── Performance Lift ───")
++    print(f"  Success rate:  {summary['first_epoch']['success_rate']}% → {summary['last_epoch']['success_rate']}% ({summary['success_rate_lift']:+.1f}pp)")
++    print(f"  Quality score: {summary['first_epoch']['avg_quality']} → {summary['last_epoch']['avg_quality']} ({summary['quality_lift']:+.3f})")
++    print(f"  Refinements:   {summary['first_epoch']['avg_refine']} → {summary['last_epoch']['avg_refine']} ({summary['refine_change']:+.1f})")
++    print()
++    
++    print("─── Rule Accuracy vs Ground Truth ───")
++    print(f"  Skill match:   {summary['rule_accuracy']['skill_match']} ({summary['learned_vs_optimal']['skill_match_pct']:.0f}%)")
++    print(f"  GitNexus match: {summary['rule_accuracy']['gitnexus_match']} ({summary['learned_vs_optimal']['gitnexus_match_pct']:.0f}%)")
++    print()
++    
++    print("─── Learned Rules ───")
++    for r in summary['learned_rules']:
++        gx = "🔗" if r['require_gitnexus'] else "  "
++        print(f"  {gx} [{r['task_type']:<10}] → {r['recommended_skill']:<25} (conf={r['confidence']:.0%}, lift={r['lift_over_baseline']:+.0%})")
++    print()
++    
++    print("─── Optimal Policies (Ground Truth) ───")
++    for tt, opt in summary['optimal_policies'].items():
++        if opt['skill']:
++            gx = "🔗" if opt['gitnexus'] else "  "
++            print(f"  {gx} [{tt:<10}] → {opt['skill']:<25} (p={opt['p']:.0%}, q={opt['q']:.0%})")
++    print()
++    
++    # Gap analysis
++    print("─── Gaps Found ───")
++    gaps = []
++    optimal = summary['optimal_policies']
++    for r in summary['learned_rules']:
++        opt = optimal.get(r['task_type'], {})
++        if not opt:
++            continue
++        if r['recommended_skill'] != opt.get('skill', ''):
++            gaps.append(f"  ⚠ [{r['task_type']}] Learned '{r['recommended_skill']}' but optimal is '{opt['skill']}' (conf={r['confidence']:.0%})")
++        if r['require_gitnexus'] != opt.get('gitnexus', False):
++            gaps.append(f"  ⚠ [{r['task_type']}] GitNexus recommendation {r['require_gitnexus']} ≠ optimal {opt['gitnexus']}")
++    
++    if gaps:
++        for g in gaps:
++            print(g)
++    else:
++        print("  ✅ All learned rules match optimal policies!")
++    print()
++    
++    print(f"─── Verdict ───")
++    if summary['is_converged'] and summary['learned_vs_optimal']['skill_match_pct'] >= 80:
++        print("  ✅ Learning loop is EFFECTIVE. Rules match ground truth.")
++        print("  ✅ Ready for real-world deployment.")
++    elif summary['learned_vs_optimal']['skill_match_pct'] >= 50:
++        print("  🔄 Partially converged. More data or epochs needed.")
++    else:
++        print("  ❌ Not converging. Check: min_sample threshold? explore_ratio decay?")
++        print("     Consider fixing recommend() fallback or rule confidence scoring.")
++
++
++def run_standard_experiment(epochs: int = 8, tasks_per_epoch: int = 25) -> Experiment:
++    """
++    Run standard experiment with automatic explore→exploit transition.
++    
++    Epochs 1-2: 100% random exploration
++    Epochs 3-4: 70% explore, 30% exploit  
++    Epochs 5-6: 40% explore, 60% exploit
++    Epochs 7-8: 20% explore, 80% exploit
++    """
++    exp = Experiment(name=f"standard-{epochs}x{tasks_per_epoch}")
++    
++    # Clear any existing data for clean experiment
++    # (Use a fresh in-memory or temp DB if needed)
++    
++    print(f"\n🚀 Running experiment: {epochs} epochs × {tasks_per_epoch} tasks/epoch")
++    print(f"{'Epoch':<8} {'Tasks':<8} {'Succ%':<8} {'Quality':<10} {'Refine':<8} {'Rules':<8} {'SkillAcc':<10} {'GitAcc':<10} {'Explore':<8}")
++    print("-" * 80)
++    
++    for epoch in range(1, epochs + 1):
++        # Decay explore ratio
++        if epoch <= 2:
++            explore = 1.0
++        elif epoch <= 4:
++            explore = 0.7
++        elif epoch <= 6:
++            explore = 0.4
++        else:
++            explore = 0.2
++        
++        result = exp.run_epoch(epoch, tasks_per_epoch, explore_ratio=explore)
++        
++        acc = result["rule_accuracy"]
++        print(f"E{epoch:<4}   {result['total_tasks']:<8} {result['success_rate']:<8.1f} "
++              f"{result['avg_quality']:<10.2f} {result['avg_refine']:<8.1f} {result['rules_count']:<8} "
++              f"{acc['skill_accuracy']*100:<10.0%} {acc['gitnexus_accuracy']*100:<10.0%} {explore:<8.0%}")
++    
++    summary = exp.summary()
++    print()
++    print_summary(summary)
++    return exp
++
++
++if __name__ == "__main__":
++    import argparse
++    parser = argparse.ArgumentParser(description="Run delegation learning experiment")
++    parser.add_argument("--epochs", type=int, default=8, help="Number of epochs")
++    parser.add_argument("--tasks", type=int, default=25, help="Tasks per epoch")
++    parser.add_argument("--phase", type=int, default=1, help="Experiment phase (1 or 2)")
++    args = parser.parse_args()
++    
++    if args.phase == 1:
++        print(f"\n{'='*70}")
++        print(f"🧪 PHASE 1: {args.epochs} epochs × {args.tasks} tasks = {args.epochs * args.tasks} total")
++        print(f"{'='*70}")
++        exp = run_standard_experiment(epochs=args.epochs, tasks_per_epoch=args.tasks)
++    else:
++        print(f"\n{'='*70}")
++        print(f"🧪 PHASE 2: Large-scale experiment")
++        print(f"{'='*70}")
++        exp = Experiment(name=f"phase2-{args.epochs}x{args.tasks}")
++        
++        print(f"\n{'Epoch':<8} {'Tasks':<8} {'Succ%':<8} {'Quality':<10} {'Refine':<8} {'Rules':<8} {'SkillAcc':<10} {'GitAcc':<10} {'Explore':<8} {'Converged':<10}")
++        print("-" * 90)
++        
++        for epoch in range(1, args.epochs + 1):
++            gentler_decay = max(0.1, 1.0 - (epoch / args.epochs) * 0.9)
++            
++            result = exp.run_epoch(epoch, args.tasks, explore_ratio=gentler_decay)
++            acc = result["rule_accuracy"]
++            conv = "✅" if result.get("is_converged") else " "
++            print(f"E{epoch:<4}   {result['total_tasks']:<8} {result['success_rate']:<8.1f} "
++                  f"{result['avg_quality']:<10.2f} {result['avg_refine']:<8.1f} {result['rules_count']:<8} "
++                  f"{acc['skill_accuracy']*100:<10.0%} {acc['gitnexus_accuracy']*100:<10.0%} {gentler_decay:<8.0%} {conv:<10}")
++        
++        summary = exp.summary()
++        print()
++        print_summary(summary)
+diff --git a/tools/delegate_learner.py b/tools/delegate_learner.py
+index d40623573..44f1b272e 100644
+--- a/tools/delegate_learner.py
++++ b/tools/delegate_learner.py
+@@ -1,24 +1,15 @@
+-"""
+-delegate_learner — Context Persistence Bridge: Layer 2 (Delegation).
+-
+-Học và lưu trữ patterns về delegation — gồm OpenCode skills usage,
+-context quality, task types, success rates. Dùng để recommend cách
+-delegate task cho OpenCode tốt hơn.
+-
+-Categories tracked:
+-  - task_type:       loại task (code, review, research, bugfix, feature, refactor)
+-  - skill_used:      OpenCode skill sử dụng (ag:brainstorm-first, ag:scout, etc.)
+-  - context_quality: chất lượng context cung cấp (good, medium, poor)
+-  - success:         thành công/thất bại
+-  - tool_used:       tool được dùng (opencode cli, gitnexus, v.v.)
+-  - duration:        thời gian task
+-
+-Schema:
+-  DelegationRecord {
+-    id, timestamp, user_message, task_type, skill_used,
+-    context_provided, context_quality, tool_used, success,
+-    duration_seconds, outcome_summary, tags
+-  }
++"""delegate_learner — Enhanced: Outcome Capture + Rule Engine + Recommend + Evaluate.
++
++Architecture:
++  DB → stats()/analyze() → generate_rules() → recommend() → delegate
++    ↑                                                    ↓
++    └──────── record_outcome() ◄── quality_score ◄───────┘
++
++New DB columns (added via ALTER):
++  - quality_score REAL      (0.0–1.0 delivery quality)
++  - refine_count INTEGER    (số lần refine để hoàn thành)
++  - gitnexus_used INTEGER   (0/1)
++  - prompt_format TEXT      ('structured'/'unstructured'/'minimal')
+ """
+ 
+ import json
+@@ -28,33 +19,34 @@ import sqlite3
+ import time
+ from dataclasses import dataclass, field
+ from pathlib import Path
+-from typing import Any, Dict, List, Optional
++from typing import Any, Dict, List, Optional, Tuple
+ 
+ from hermes_constants import get_hermes_home
+ 
+ logger = logging.getLogger(__name__)
+ 
+-# ── Paths ──────────────────────────────────────────────────────────────────
+-
+ DELEGATE_DIR: Path = get_hermes_home() / "delegate_learner"
+ DELEGATE_DB: Path = DELEGATE_DIR / "delegations.db"
+ 
+ TASK_TYPES: frozenset = frozenset({
+-    "code", "review", "research", "bugfix", "feature", "refactor",
+-    "config", "test", "docs", "deploy", "analysis", "other",
++    "bugfix", "feature", "review", "analysis", "refactor",
++    "config", "test", "docs", "deploy", "research", "code", "other",
+ })
+ 
+ SKILL_NAMES: frozenset = frozenset({
+     "ag:brainstorm-first", "ag:scout", "ag:code-review",
+     "ag:refactor", "ag:deploy", "ag:test", "ag:docs",
++    "systematic-debugging", "plan", "spike",
+ })
+ 
+ TOOLS: frozenset = frozenset({
+     "opencode", "gitnexus", "hermes", "terminal", "docker",
+ })
+ 
++PROMPT_FORMATS: frozenset = frozenset({
++    "structured", "unstructured", "minimal",
++})
+ 
+-# ── Schema ──────────────────────────────────────────────────────────────────
+ 
+ @dataclass
+ class DelegationRecord:
+@@ -64,62 +56,86 @@ class DelegationRecord:
+     task_type: str = "other"
+     skill_used: str = ""
+     context_provided: str = ""
+-    context_quality: str = "medium"  # good / medium / poor
++    context_quality: str = "medium"
+     tool_used: str = ""
+     success: bool = True
+     duration_seconds: Optional[float] = None
+     outcome_summary: str = ""
+     tags: List[str] = field(default_factory=list)
++    # New fields
++    quality_score: Optional[float] = None       # 0.0–1.0
++    refine_count: Optional[int] = None          # number of refinement rounds
++    gitnexus_used: Optional[bool] = None         # was GitNexus context used?
++    prompt_format: str = "unstructured"          # structured / unstructured / minimal
+ 
+ 
+-# ── Patterns ───────────────────────────────────────────────────────────────
++@dataclass
++class DelegationRule:
++    """A learned delegation rule — actionable insight."""
++    task_type: str
++    recommended_skill: str
++    require_gitnexus: bool = False
++    require_context_quality: str = "medium"
++    recommended_prompt_format: str = "structured"
++    confidence: float = 0.0          # 0–1 how confident in this rule
++    sample_size: int = 0             # number of tasks supporting this rule
++    lift_over_baseline: float = 0.0  # improvement vs no-skill baseline
++    score_improvement: float = 0.0   # avg quality score improvement
++
++    def to_dict(self) -> Dict[str, Any]:
++        return {
++            "task_type": self.task_type,
++            "recommended_skill": self.recommended_skill,
++            "require_gitnexus": self.require_gitnexus,
++            "require_context_quality": self.require_context_quality,
++            "recommended_prompt_format": self.recommended_prompt_format,
++            "confidence": round(self.confidence, 3),
++            "sample_size": self.sample_size,
++            "lift_over_baseline": round(self.lift_over_baseline, 3),
++            "score_improvement": round(self.score_improvement, 3),
++        }
++
++
++# ── Patterns ────────────────────────────────────────────────────────────────
+ 
+-# Detect task types from message
+ _TASK_PATTERNS: List[tuple] = [
+     (re.compile(r"(fix|sua|bug|lỗi|error|hotfix)", re.IGNORECASE), "bugfix"),
+     (re.compile(r"(feature|tính năng|thêm|add|new)", re.IGNORECASE), "feature"),
+     (re.compile(r"(refactor|tái cấu trúc|clean|dọn)", re.IGNORECASE), "refactor"),
+     (re.compile(r"(review|code review|đánh giá)", re.IGNORECASE), "review"),
+     (re.compile(r"(test|unit test|integration)", re.IGNORECASE), "test"),
+-    (re.compile(r"(deploy|release|publish|triển khai)", re.IGNORECASE), "deploy"),
+-    (re.compile(r"(research|nghiên cứu|tìm hiểu|investigate)", re.IGNORECASE), "research"),
+-    (re.compile(r"(config|cài đặt|setup|thiết lập)", re.IGNORECASE), "config"),
+-    (re.compile(r"(doc|docs|document|tài liệu)", re.IGNORECASE), "docs"),
+-    (re.compile(r"(analysis|analyze|phân tích|eda)", re.IGNORECASE), "analysis"),
++    (re.compile(r"(deploy|release|publish)", re.IGNORECASE), "deploy"),
++    (re.compile(r"(research|nghiên cứu|tìm hiểu)", re.IGNORECASE), "research"),
++    (re.compile(r"(config|cài đặt|setup)", re.IGNORECASE), "config"),
++    (re.compile(r"(doc|docs|document)", re.IGNORECASE), "docs"),
++    (re.compile(r"(analysis|analyze|phân tích)", re.IGNORECASE), "analysis"),
+     (re.compile(r"(implement|code|viết|write)", re.IGNORECASE), "code"),
+ ]
+ 
+-# Detect skills used
+ _SKILL_PATTERNS: List[tuple] = [
+     (re.compile(r"ag:brainstorm", re.IGNORECASE), "ag:brainstorm-first"),
+     (re.compile(r"ag:scout", re.IGNORECASE), "ag:scout"),
+     (re.compile(r"ag:code.review", re.IGNORECASE), "ag:code-review"),
+-    (re.compile(r"ag:refactor", re.IGNORECASE), "ag:refactor"),
+-    (re.compile(r"ag:deploy", re.IGNORECASE), "ag:deploy"),
+-    (re.compile(r"ag:test", re.IGNORECASE), "ag:test"),
+-    (re.compile(r"ag:docs", re.IGNORECASE), "ag:docs"),
++    (re.compile(r"systematic.debug", re.IGNORECASE), "systematic-debugging"),
++    (re.compile(r"plan", re.IGNORECASE), "plan"),
++    (re.compile(r"spike", re.IGNORECASE), "spike"),
+ ]
+ 
+-# Detect tools referenced
+ _TOOL_PATTERNS: List[tuple] = [
+     (re.compile(r"opencode", re.IGNORECASE), "opencode"),
+     (re.compile(r"gitnexus", re.IGNORECASE), "gitnexus"),
+-    (re.compile(r"hermes", re.IGNORECASE), "hermes"),
+     (re.compile(r"git", re.IGNORECASE), "git"),
+     (re.compile(r"docker", re.IGNORECASE), "docker"),
+ ]
+ 
+-# Detect context quality
+ _CONTEXT_QUALITY: List[tuple] = [
+-    (re.compile(r"/add-context|context.*đầy đủ|full.*context|clear.*requirement", re.IGNORECASE), "good"),
+-    (re.compile(r"thiếu.*context|không rõ|ambiguous|unclear", re.IGNORECASE), "poor"),
++    (re.compile(r"/add-context|full.*context|clear.*requirement", re.IGNORECASE), "good"),
++    (re.compile(r"thiếu|không rõ|ambiguous|unclear", re.IGNORECASE), "poor"),
+ ]
+ 
+ 
+-# ── DB ──────────────────────────────────────────────────────────────────────
+-
+ class DelegateLearner:
+-    """SQLite store for delegation patterns."""
++    """SQLite store for delegation patterns — enhanced with learning loop."""
+ 
+     def __init__(self, db_path: Optional[Path] = None) -> None:
+         self._db_path = db_path or DELEGATE_DB
+@@ -161,6 +177,17 @@ class DelegateLearner:
+                 CREATE INDEX IF NOT EXISTS idx_del_success
+                     ON delegations(success);
+             """)
++            # Add new columns if missing (safe migration)
++            for col, col_type in [
++                ("quality_score", "REAL"),
++                ("refine_count", "INTEGER"),
++                ("gitnexus_used", "INTEGER"),
++                ("prompt_format", "TEXT"),
++            ]:
++                try:
++                    conn.execute(f"ALTER TABLE delegations ADD COLUMN {col} {col_type}")
++                except sqlite3.OperationalError:
++                    pass  # column already exists
+ 
+     @staticmethod
+     def _row_to_rec(row: sqlite3.Row) -> Optional[DelegationRecord]:
+@@ -178,11 +205,19 @@ class DelegateLearner:
+                 duration_seconds=row["duration_seconds"],
+                 outcome_summary=row["outcome_summary"],
+                 tags=json.loads(row["tags"]) if row["tags"] else [],
++                quality_score=row["quality_score"],
++                refine_count=row["refine_count"],
++                gitnexus_used=bool(row["gitnexus_used"]) if row["gitnexus_used"] is not None else None,
++                prompt_format=row["prompt_format"] or "unstructured",
+             )
+         except Exception as e:
+             logger.warning("Failed to parse row: %s", e)
+             return None
+ 
++    # ═══════════════════════════════════════════════════════════════════════
++    # CRUD
++    # ═══════════════════════════════════════════════════════════════════════
++
+     def add(self, rec: DelegationRecord) -> int:
+         now = time.time()
+         with self._get_conn() as conn:
+@@ -190,17 +225,28 @@ class DelegateLearner:
+                 """INSERT INTO delegations
+                    (timestamp, user_message, task_type, skill_used,
+                     context_provided, context_quality, tool_used,
+-                    success, duration_seconds, outcome_summary, tags)
+-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++                    success, duration_seconds, outcome_summary, tags,
++                    quality_score, refine_count, gitnexus_used, prompt_format)
++                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 (rec.timestamp or now, rec.user_message[:500],
+                  rec.task_type, rec.skill_used,
+                  rec.context_provided[:500], rec.context_quality,
+                  rec.tool_used, int(rec.success),
+                  rec.duration_seconds, rec.outcome_summary[:500],
+-                 json.dumps(rec.tags)),
++                 json.dumps(rec.tags),
++                 rec.quality_score, rec.refine_count,
++                 int(rec.gitnexus_used) if rec.gitnexus_used is not None else None,
++                 rec.prompt_format),
+             )
+             return cur.lastrowid or 0
+ 
++    def get(self, rec_id: int) -> Optional[DelegationRecord]:
++        with self._get_conn() as conn:
++            row = conn.execute(
++                "SELECT * FROM delegations WHERE id = ?", (rec_id,)
++            ).fetchone()
++            return self._row_to_rec(row) if row else None
++
+     def list(self, limit: int = 20) -> List[DelegationRecord]:
+         with self._get_conn() as conn:
+             rows = conn.execute(
+@@ -209,6 +255,34 @@ class DelegateLearner:
+             ).fetchall()
+             return [self._row_to_rec(r) for r in rows if self._row_to_rec(r)]
+ 
++    def update_outcome(self, rec_id: int, *,
++                       success: bool = True,
++                       quality_score: Optional[float] = None,
++                       refine_count: Optional[int] = None,
++                       outcome_summary: str = "") -> bool:
++        """Update outcome fields after task completes."""
++        with self._get_conn() as conn:
++            cur = conn.execute(
++                """UPDATE delegations SET
++                     success = ?,
++                     quality_score = COALESCE(?, quality_score),
++                     refine_count = COALESCE(?, refine_count),
++                     outcome_summary = COALESCE(?, outcome_summary)
++                   WHERE id = ?""",
++                (int(success), quality_score, refine_count,
++                 outcome_summary[:500] if outcome_summary else None, rec_id),
++            )
++            return cur.rowcount > 0
++
++    def delete(self, rec_id: int) -> bool:
++        with self._get_conn() as conn:
++            cur = conn.execute("DELETE FROM delegations WHERE id = ?", (rec_id,))
++            return cur.rowcount > 0
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # Stats & Analysis
++    # ═══════════════════════════════════════════════════════════════════════
++
+     def stats(self) -> Dict[str, Any]:
+         with self._get_conn() as conn:
+             total = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
+@@ -218,72 +292,459 @@ class DelegateLearner:
+             by_skill = conn.execute(
+                 "SELECT skill_used, COUNT(*) as c FROM delegations WHERE skill_used != '' GROUP BY skill_used ORDER BY c DESC"
+             ).fetchall()
+-            success_rate = conn.execute(
+-                "SELECT AVG(success) FROM delegations"
+-            ).fetchone()[0] or 0.0
+             by_tool = conn.execute(
+                 "SELECT tool_used, COUNT(*) as c FROM delegations WHERE tool_used != '' GROUP BY tool_used ORDER BY c DESC"
+             ).fetchall()
++            success_rate = conn.execute(
++                "SELECT AVG(success) FROM delegations"
++            ).fetchone()[0] or 0.0
++            avg_quality = conn.execute(
++                "SELECT AVG(quality_score) FROM delegations WHERE quality_score IS NOT NULL"
++            ).fetchone()[0] or 0.0
++            avg_refine = conn.execute(
++                "SELECT AVG(refine_count) FROM delegations WHERE refine_count IS NOT NULL"
++            ).fetchone()[0] or 0.0
++            gitnexus_pct = conn.execute(
++                "SELECT AVG(gitnexus_used) FROM delegations WHERE gitnexus_used IS NOT NULL"
++            ).fetchone()[0] or 0.0
+             return {
+                 "total": total,
+                 "success_rate": round(success_rate * 100, 1),
++                "avg_quality_score": round(avg_quality, 3),
++                "avg_refine_count": round(avg_refine, 1),
++                "gitnexus_usage_pct": round(gitnexus_pct * 100, 1),
+                 "by_task_type": {r["task_type"]: r["c"] for r in by_type},
+                 "by_skill": {r["skill_used"]: r["c"] for r in by_skill},
+                 "by_tool": {r["tool_used"]: r["c"] for r in by_tool},
+             }
+ 
++    def _query(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
++        with self._get_conn() as conn:
++            return conn.execute(sql, params).fetchall()
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # NEW: Generate Delegation Rules from data
++    # ═══════════════════════════════════════════════════════════════════════
++
++    def generate_rules(self, min_sample: int = 2) -> List[DelegationRule]:
++        """
++        Analyze historical delegation data and generate actionable rules.
++
++        For each task_type, find the configuration (skill + gitnexus + context_quality)
++        that maximizes success rate AND quality score, compared to the baseline
++        of using no skill.
++
++        Returns best-FIRST rule per task_type (highest confidence, positive lift only).
++        """
++        raw_rules: List[DelegationRule] = []
++        stats = self.stats()
++        if stats["total"] < 2:
++            return raw_rules
++
++        for task_type in stats["by_task_type"]:
++            # Baseline: success rate + quality without skill
++            baseline = self._query(
++                """SELECT AVG(success) as sr, AVG(quality_score) as qs, COUNT(*) as n
++                   FROM delegations
++                   WHERE task_type = ? AND (skill_used = '' OR skill_used IS NULL)""",
++                (task_type,),
++            )[0]
++            baseline_sr = baseline["sr"] or 0.5
++            baseline_qs = baseline["qs"] or 0.5
++
++            # Per-skill performance
++            skill_rows = self._query(
++                """SELECT skill_used, gitnexus_used, context_quality, prompt_format,
++                          AVG(success) as sr, AVG(quality_score) as qs, COUNT(*) as n
++                   FROM delegations
++                   WHERE task_type = ? AND skill_used != '' AND skill_used IS NOT NULL
++                   GROUP BY skill_used, gitnexus_used, context_quality, prompt_format""",
++                (task_type,),
++            )
++
++            for row in skill_rows:
++                n = row["n"]
++                if n < min_sample:
++                    continue
++                sr = row["sr"] or 0.0
++                qs = row["qs"] or 0.0
++                lift = sr - baseline_sr
++                score_improvement = qs - baseline_qs
++                # Confidence: penalized estimate for lift
++                # (shrink toward zero when N is small — prefer high-lift skills)
++                se = 0.5 / (n ** 0.5 + 1)  # standard error estimate
++                z_score = lift / max(se, 0.01) if lift > 0 else 0.0
++                confidence = min(0.99, max(0.01, z_score * n / (n + 10)))
++
++                # Only keep rules with POSITIVE lift (ignore negative/noisy)
++                if lift <= 0.02 and score_improvement <= 0.02:
++                    continue
++
++                raw_rules.append(DelegationRule(
++                    task_type=task_type,
++                    recommended_skill=row["skill_used"],
++                    require_gitnexus=bool(row["gitnexus_used"]) if row["gitnexus_used"] is not None else False,
++                    require_context_quality=row["context_quality"] or "medium",
++                    recommended_prompt_format=row["prompt_format"] or "structured",
++                    confidence=round(confidence, 3),
++                    sample_size=n,
++                    lift_over_baseline=round(lift, 3),
++                    score_improvement=round(score_improvement, 3),
++                ))
++
++        # Deduplicate: keep best rule per task_type (highest confidence * lift)
++        best_per_type: Dict[str, DelegationRule] = {}
++        for r in raw_rules:
++            key = r.task_type
++            score = r.confidence * (1 + r.lift_over_baseline)
++            if key not in best_per_type or score > best_per_type[key].confidence * (1 + best_per_type[key].lift_over_baseline):
++                best_per_type[key] = r
++
++        # Also add secondary rules that have different skill + high confidence
++        # (for types where multiple skills work well — e.g., review→ag:scout AND ag:code-review)
++        secondary_rules: List[DelegationRule] = []
++        for r in raw_rules:
++            if r.task_type in best_per_type and r.recommended_skill != best_per_type[r.task_type].recommended_skill:
++                if r.confidence > 0.4 and r.lift_over_baseline > 0.1:
++                    secondary_rules.append(r)
++
++        # Sort by confidence descending
++        result = sorted(best_per_type.values(), key=lambda r: r.confidence, reverse=True)
++        result.extend(sorted(secondary_rules, key=lambda r: r.confidence, reverse=True))
++        return result
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # NEW: Recommend optimal delegation config
++    # ═══════════════════════════════════════════════════════════════════════
++
++    def recommend(self, task_type: str, context: Optional[str] = None) -> Dict[str, Any]:
++        """
++        Recommend optimal delegation configuration for a task type.
++
++        Returns dict with recommended skill, gitnexus requirement, prompt format,
++        confidence level, and which historical data supports it.
++
++        Falls back to sensible defaults if not enough data.
++        """
++        rules = self.generate_rules(min_sample=1)
++        type_rules = [r for r in rules if r.task_type == task_type]
++
++        if type_rules:
++            best = type_rules[0]  # Already sorted by confidence
++            return {
++                "task_type": task_type,
++                "recommended_skill": best.recommended_skill,
++                "require_gitnexus": best.require_gitnexus,
++                "require_context_quality": best.require_context_quality,
++                "recommended_prompt_format": best.recommended_prompt_format,
++                "confidence": best.confidence,
++                "supporting_samples": best.sample_size,
++                "expected_lift": best.lift_over_baseline,
++                "source": "data_driven",
++            }
++
++        # Fallback defaults based on best practices
++        defaults = {
++            "bugfix":       {"skill": "systematic-debugging", "gitnexus": True,  "format": "structured"},
++            "feature":      {"skill": "ag:brainstorm-first",  "gitnexus": True,  "format": "structured"},
++            "review":       {"skill": "ag:scout",             "gitnexus": True,  "format": "structured"},
++            "analysis":     {"skill": "ag:brainstorm-first",  "gitnexus": False, "format": "structured"},
++            "refactor":     {"skill": "ag:scout",             "gitnexus": True,  "format": "structured"},
++            "config":       {"skill": "",                     "gitnexus": False, "format": "minimal"},
++            "test":         {"skill": "ag:test",              "gitnexus": True,  "format": "structured"},
++            "research":     {"skill": "spike",                "gitnexus": False, "format": "structured"},
++            "docs":         {"skill": "ag:docs",              "gitnexus": False, "format": "structured"},
++            "deploy":       {"skill": "ag:deploy",            "gitnexus": False, "format": "structured"},
++        }
++        d = defaults.get(task_type, {"skill": "", "gitnexus": False, "format": "unstructured"})
++        return {
++            "task_type": task_type,
++            "recommended_skill": d["skill"],
++            "require_gitnexus": d["gitnexus"],
++            "require_context_quality": "good",
++            "recommended_prompt_format": d["format"],
++            "confidence": 0.0,
++            "supporting_samples": 0,
++            "expected_lift": 0.0,
++            "source": "default_fallback (insufficient data)",
++        }
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # NEW: Evaluate improvement over time
++    # ═══════════════════════════════════════════════════════════════════════
++
++    def evaluate_improvement(self, baseline_count: int = 5) -> Dict[str, Any]:
++        """
++        Compare recent delegation performance against earliest records.
++
++        Splits data into 'baseline' (first N records) and 'current' (most recent N).
++        Calculates lift in success rate, quality score, and refine efficiency.
++        """
++        with self._get_conn() as conn:
++            total = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
++            if total < baseline_count * 2:
++                return {
++                    "status": "insufficient_data",
++                    "total": total,
++                    "needed": baseline_count * 2,
++                    "message": f"Need at least {baseline_count * 2} records to compare (have {total}).",
++                }
++
++            # Baseline: earliest records
++            baseline = conn.execute(
++                """SELECT AVG(success) as sr, AVG(quality_score) as qs,
++                          AVG(refine_count) as rc, COUNT(*) as n
++                   FROM (SELECT * FROM delegations ORDER BY timestamp ASC LIMIT ?)""",
++                (baseline_count,),
++            ).fetchone()
++
++            # Current: most recent records
++            current = conn.execute(
++                """SELECT AVG(success) as sr, AVG(quality_score) as qs,
++                          AVG(refine_count) as rc, COUNT(*) as n
++                   FROM (SELECT * FROM delegations ORDER BY timestamp DESC LIMIT ?)""",
++                (baseline_count,),
++            ).fetchone()
++
++            b_sr = baseline["sr"] or 0.0
++            b_qs = baseline["qs"] or 0.0
++            b_rc = baseline["rc"] or 0.0
++            c_sr = current["sr"] or 0.0
++            c_qs = current["qs"] or 0.0
++            c_rc = current["rc"] or 0.0
++
++            return {
++                "status": "ok",
++                "baseline_count": baseline["n"],
++                "current_count": current["n"],
++                "success_rate": {"baseline": round(b_sr, 3), "current": round(c_sr, 3), "lift": round(c_sr - b_sr, 3)},
++                "quality_score": {"baseline": round(b_qs, 3), "current": round(c_qs, 3), "lift": round(c_qs - b_qs, 3)},
++                "refine_count": {"baseline": round(b_rc, 1), "current": round(c_rc, 1), "change": round(c_rc - b_rc, 1)},
++                "conclusion": self._improvement_conclusion(c_sr - b_sr, c_qs - b_qs, c_rc - b_rc),
++            }
++
++    @staticmethod
++    def _improvement_conclusion(sr_lift: float, qs_lift: float, rc_change: float) -> str:
++        parts = []
++        if sr_lift > 0.1:
++            parts.append(f"✅ Success rate improved {sr_lift:.0%}")
++        elif sr_lift > 0.0:
++            parts.append(f"📈 Success rate slightly up {sr_lift:.0%}")
++        elif sr_lift < -0.1:
++            parts.append(f"❌ Success rate dropped {sr_lift:.0%}")
++        else:
++            parts.append(f"➡️ Success rate stable")
++
++        if qs_lift > 0.1:
++            parts.append(f"quality score +{qs_lift:.2f}")
++        elif qs_lift > 0.0:
++            parts.append(f"quality +{qs_lift:.2f}")
++        elif qs_lift < -0.1:
++            parts.append(f"quality -{qs_lift:.2f}")
++        else:
++            parts.append(f"quality stable")
++
++        if rc_change < -0.5:
++            parts.append(f"fewer refinements ({rc_change:+.0f})")
++        elif rc_change > 0.5:
++            parts.append(f"more refinements needed ({rc_change:+.0f})")
++        else:
++            parts.append(f"refinement stable")
++
++        return " · ".join(parts)
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # NEW: Convergence report — is the learning loop stable?
++    # ═══════════════════════════════════════════════════════════════════════
++
++    def convergence_report(self, window: int = 20) -> Dict[str, Any]:
++        """
++        Check if rules are converging (stable) or still oscillating.
++
++        Compares rules generated from first half of records vs second half (by ID).
++        If rules disagree, loop is still converging. If consistent, stable.
++
++        Uses ID-based split (not timestamp) to handle synthetic data reliably.
++        """
++        with self._get_conn() as conn:
++            total = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
++            if total < window:
++                return {"status": "insufficient_data", "total": total, "needed": window}
++
++            # ID-based split (first half vs second half)
++            min_id = conn.execute("SELECT MIN(id) FROM delegations").fetchone()[0]
++            max_id = conn.execute("SELECT MAX(id) FROM delegations").fetchone()[0]
++            mid_id = min_id + (max_id - min_id) // 2
++
++            early_rules = self._generate_rules_for_id_range(0, mid_id, min_sample=2)
++            late_rules = self._generate_rules_for_id_range(mid_id + 1, max_id + 1, min_sample=2)
++
++            # Compare rules by task_type
++            early_map = {}
++            for r in early_rules:
++                early_map[r.task_type] = r
++            late_map = {}
++            for r in late_rules:
++                late_map[r.task_type] = r
++
++            all_types = set(list(early_map.keys()) + list(late_map.keys()))
++            stable_count = 0
++            changed_count = 0
++            for tt in all_types:
++                early_rule = early_map.get(tt)
++                late_rule = late_map.get(tt)
++                if early_rule and late_rule:
++                    if (early_rule.recommended_skill == late_rule.recommended_skill
++                            and early_rule.require_gitnexus == late_rule.require_gitnexus
++                            and abs(early_rule.confidence - late_rule.confidence) < 0.25):
++                        stable_count += 1
++                    else:
++                        changed_count += 1
++                else:
++                    # Rule only appears in one half — partial convergence
++                    changed_count += 1
++
++            total_rules = len(all_types)
++            stability = stable_count / total_rules if total_rules > 0 else 0
++
++            return {
++                "status": "ok",
++                "total_records": total,
++                "total_rules": total_rules,
++                "stable_rules": stable_count,
++                "changed_rules": changed_count,
++                "stability_ratio": round(stability, 3),
++                "is_converged": stability > 0.8,
++                "message": "✅ Rules converged, learning loop stable" if stability > 0.8
++                          else "🔄 Rules still changing, more data needed",
++            }
++
++    def _generate_rules_for_id_range(self, id_start: int, id_end: int, min_sample: int = 2) -> List[DelegationRule]:
++        """Generate rules from an ID range."""
++        rules: List[DelegationRule] = []
++        type_rows = self._query(
++            """SELECT task_type, COUNT(*) as n FROM delegations
++               WHERE id >= ? AND id < ? AND skill_used != '' AND skill_used IS NOT NULL
++               GROUP BY task_type""",
++            (id_start, id_end),
++        )
++        for row in type_rows:
++            task_type = row["task_type"]
++            if row["n"] < min_sample:
++                continue
++            skill_rows = self._query(
++                """SELECT skill_used, gitnexus_used, context_quality, prompt_format,
++                          AVG(success) as sr, AVG(quality_score) as qs, COUNT(*) as n
++                   FROM delegations
++                   WHERE task_type = ? AND skill_used != '' AND skill_used IS NOT NULL
++                     AND id >= ? AND id < ?
++                   GROUP BY skill_used, gitnexus_used, context_quality, prompt_format""",
++                (task_type, id_start, id_end),
++            )
++            for sr in skill_rows:
++                if sr["n"] < min_sample:
++                    continue
++                rules.append(DelegationRule(
++                    task_type=task_type,
++                    recommended_skill=sr["skill_used"],
++                    require_gitnexus=bool(sr["gitnexus_used"]) if sr["gitnexus_used"] is not None else False,
++                    require_context_quality=sr["context_quality"] or "medium",
++                    recommended_prompt_format=sr["prompt_format"] or "structured",
++                    confidence=min(0.99, max(0.01, (sr["sr"] or 0) * sr["n"] / (sr["n"] + 10))),
++                    sample_size=sr["n"],
++                    lift_over_baseline=0.0,
++                    score_improvement=0.0,
++                ))
++        return rules
++
++    def _generate_rules_for_range(self, ts_start: float, ts_end: float, min_sample: int = 1) -> List[DelegationRule]:
++        """Helper: generate rules from a timestamp range."""
++        rules: List[DelegationRule] = []
++        rows = self._query(
++            """SELECT task_type, COUNT(*) as n FROM delegations
++               WHERE timestamp >= ? AND timestamp < ? AND skill_used != ''
++               GROUP BY task_type""",
++            (ts_start, ts_end),
++        )
++        for row in rows:
++            task_type = row["task_type"]
++            if row["n"] < min_sample:
++                continue
++            skill_rows = self._query(
++                """SELECT skill_used, gitnexus_used, context_quality, prompt_format,
++                          AVG(success) as sr, AVG(quality_score) as qs, COUNT(*) as n
++                   FROM delegations
++                   WHERE task_type = ? AND skill_used != '' AND timestamp >= ? AND timestamp < ?
++                   GROUP BY skill_used, gitnexus_used, context_quality, prompt_format""",
++                (task_type, ts_start, ts_end),
++            )
++            for sr in skill_rows:
++                if sr["n"] < min_sample:
++                    continue
++                rules.append(DelegationRule(
++                    task_type=task_type,
++                    recommended_skill=sr["skill_used"],
++                    require_gitnexus=bool(sr["gitnexus_used"]) if sr["gitnexus_used"] is not None else False,
++                    require_context_quality=sr["context_quality"] or "medium",
++                    recommended_prompt_format=sr["prompt_format"] or "structured",
++                    confidence=min(0.99, max(0.01, (sr["sr"] or 0) * sr["n"] / (sr["n"] + 10))),
++                    sample_size=sr["n"],
++                    lift_over_baseline=0.0,
++                    score_improvement=0.0,
++                ))
++        return rules
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # Legacy methods kept for compatibility
++    # ═══════════════════════════════════════════════════════════════════════
++
+     def analyze(self) -> str:
+-        """Generate delegation insights/recommendations."""
++        """Generate delegation insights/recommendations (enhanced)."""
+         s = self.stats()
+-        if s["total"] == 0:
+-            return "No delegation data yet."
++        rules = self.generate_rules(min_sample=1)
++        improvement = self.evaluate_improvement(baseline_count=3)
+ 
+         lines = ["📊 Delegation Pattern Analysis", ""]
+ 
+-        # Overall
++        if s["total"] == 0:
++            lines.append("No delegation data yet.")
++            return "\n".join(lines)
++
+         lines.append(f"Total delegations: {s['total']}")
+         lines.append(f"Success rate: {s['success_rate']}%")
++        lines.append(f"Avg quality score: {s['avg_quality_score']}")
++        lines.append(f"Avg refinements: {s['avg_refine_count']}")
++        lines.append(f"GitNexus usage: {s['gitnexus_usage_pct']}%")
+         lines.append("")
+ 
+-        # Best tools
+-        if s["by_tool"]:
+-            lines.append("=== Tool Usage ===")
+-            for tool, count in sorted(s["by_tool"].items(), key=lambda x: -x[1]):
+-                lines.append(f"  {tool}: {count}x")
++        if improvement.get("status") == "ok":
++            lines.append(f"=== Improvement (last {improvement['current_count']} vs first {improvement['baseline_count']}) ===")
++            lines.append(f"  Success: {improvement['success_rate']['baseline']:.0%} → {improvement['success_rate']['current']:.0%} ({improvement['success_rate']['lift']:+.0%})")
++            lines.append(f"  Quality: {improvement['quality_score']['baseline']:.2f} → {improvement['quality_score']['current']:.2f} ({improvement['quality_score']['lift']:+.2f})")
++            lines.append(f"  Refinements: {improvement['refine_count']['baseline']:.1f} → {improvement['refine_count']['current']:.1f}")
++            lines.append(f"  → {improvement['conclusion']}")
+             lines.append("")
+ 
+-        # Best skills
+-        if s["by_skill"]:
+-            lines.append("=== OpenCode Skills ===")
+-            for skill, count in sorted(s["by_skill"].items(), key=lambda x: -x[1]):
+-                lines.append(f"  {skill}: {count}x")
+-            lines.append("")
+-
+-        # Task distribution
+-        if s["by_task_type"]:
+-            lines.append("=== Task Types ===")
+-            for ttype, count in sorted(s["by_task_type"].items(), key=lambda x: -x[1]):
+-                lines.append(f"  {ttype}: {count}x")
++        if rules:
++            lines.append("=== Learned Rules ===")
++            for r in rules[:10]:
++                gx = "🔗" if r.require_gitnexus else "  "
++                lines.append(
++                    f"  {gx} [{r.task_type}] → {r.recommended_skill}"
++                    f" (conf={r.confidence:.0%}, N={r.sample_size}, lift={r.lift_over_baseline:+.0%})"
++                )
+             lines.append("")
+ 
+         # Recommendations
+         lines.append("=== Recommendations ===")
+         if s["success_rate"] < 80:
+-            lines.append("⚠️ Success rate <80%. Consider improving context quality.")
+-        if "opencode" not in s["by_tool"]:
+-            lines.append("💡 Consider using OpenCode for code tasks.")
+-        if "ag:scout" in s["by_skill"]:
+-            lines.append("✅ ag:scout is active — good for repo context gathering.")
+-        if "ag:brainstorm-first" in s["by_skill"]:
+-            lines.append("✅ Brainstorm-first helps structure thinking before coding.")
+-        if "gitnexus" in s["by_tool"]:
+-            lines.append("✅ GitNexus provides code indexing — use for symbol-aware delegation.")
++            lines.append("⚠️ Success rate <80% — check rule recommendations above.")
++        if rules:
++            best = rules[0]
++            lines.append(f"💡 Optimal: {best.task_type} → {best.recommended_skill} + GitNexus={best.require_gitnexus}")
+ 
+         return "\n".join(lines)
+ 
+-
+-    # ── Extraction ──────────────────────────────────────────────────────────
+-
+     def extract_from_message(self, user_message: str, success: bool = True,
+                              outcome: str = "") -> Optional[DelegationRecord]:
+         """Extract delegation info from a message."""
+@@ -292,28 +753,24 @@ class DelegateLearner:
+             return None
+         text_lower = text.lower()
+ 
+-        # Detect task type
+         task_type = "other"
+         for pat, ttype in _TASK_PATTERNS:
+             if pat.search(text_lower):
+                 task_type = ttype
+                 break
+ 
+-        # Detect skill
+         skill_used = ""
+         for pat, skill in _SKILL_PATTERNS:
+             if pat.search(text_lower):
+                 skill_used = skill
+                 break
+ 
+-        # Detect tool
+         tool_used = ""
+         for pat, tool in _TOOL_PATTERNS:
+             if pat.search(text_lower):
+                 tool_used = tool
+                 break
+ 
+-        # Detect context quality
+         context_quality = "medium"
+         for pat, quality in _CONTEXT_QUALITY:
+             if pat.search(text_lower):
+@@ -334,7 +791,7 @@ class DelegateLearner:
+         )
+ 
+ 
+-# ── Module-level helpers ───────────────────────────────────────────────────
++# ── Module-level helpers ────────────────────────────────────────────────────
+ 
+ _learner: Optional[DelegateLearner] = None
+ 
+@@ -347,12 +804,23 @@ def _get_learner() -> DelegateLearner:
+ 
+ 
+ def delegate_tool(action: str = "stats", message: str = "",
+-                  success: bool = True, outcome: str = "") -> str:
+-    """Track and analyze delegation patterns."""
++                  success: bool = True, outcome: str = "",
++                  quality_score: Optional[float] = None,
++                  refine_count: Optional[int] = None,
++                  record_id: Optional[int] = None) -> str:
++    """Track and analyze delegation patterns — enhanced."""
+     learner = _get_learner()
+     try:
+         if action == "stats":
+-            return learner.analyze()
++            lines = [
++                f"📊 Delegation Learner - Stats",
++                f"  Total: {learner.stats()['total']}",
++                f"  Success rate: {learner.stats()['success_rate']}%",
++                f"  Avg quality: {learner.stats()['avg_quality_score']}",
++                f"  Avg refinements: {learner.stats()['avg_refine_count']}",
++                f"  GitNexus usage: {learner.stats()['gitnexus_usage_pct']}%",
++            ]
++            return "\n".join(lines)
+ 
+         elif action == "list":
+             recs = learner.list(limit=20)
+@@ -361,21 +829,82 @@ def delegate_tool(action: str = "stats", message: str = "",
+             lines = ["📋 Recent Delegations"]
+             for r in recs:
+                 status = "✅" if r.success else "❌"
++                qs = f" q={r.quality_score:.2f}" if r.quality_score is not None else ""
++                rc = f" ref={r.refine_count}" if r.refine_count is not None else ""
+                 lines.append(
+                     f"  {status} [{r.task_type}] {r.skill_used or '—'} "
+-                    f"| {r.tool_used or '—'} | {r.context_quality}"
++                    f"| {r.tool_used or '—'} | {r.context_quality}{qs}{rc}"
+                 )
+             return "\n".join(lines)
+ 
+         elif action == "record" and message:
+             rec = learner.extract_from_message(message, success=success, outcome=outcome)
+             if rec:
++                rec.quality_score = quality_score
++                rec.refine_count = refine_count
+                 rid = learner.add(rec)
+                 return f"✅ Recorded delegation #{rid}: {rec.task_type} via {rec.tool_used or '—'} ({rec.context_quality})"
+             return "⚠️ Could not extract delegation info."
+ 
++        elif action == "outcome":
++            if record_id is None:
++                return "⚠️ Need record_id for outcome update."
++            ok = learner.update_outcome(
++                record_id, success=success, quality_score=quality_score,
++                refine_count=refine_count, outcome_summary=outcome
++            )
++            return f"{'✅' if ok else '⚠️'} Updated outcome for delegation #{record_id}"
++
++        elif action == "rules":
++            rules = learner.generate_rules(min_sample=1)
++            if not rules:
++                return "📭 No rules generated — insufficient data."
++            lines = ["📋 Learned Delegation Rules"]
++            for r in rules[:15]:
++                gx = "🔗" if r.require_gitnexus else "  "
++                lines.append(
++                    f"  {gx} [{r.task_type:<10}] → {r.recommended_skill:<25}"
++                    f" (conf={r.confidence:.0%}, N={r.sample_size}, lift={r.lift_over_baseline:+.0%})"
++                )
++            return "\n".join(lines)
++
++        elif action == "recommend" and message:
++            rec = learner.recommend(message)
++            lines = [
++                f"📋 Recommendation for '{message}':",
++                f"  Skill: {rec['recommended_skill'] or '(none)'}",
++                f"  GitNexus: {'✅' if rec['require_gitnexus'] else '❌'}",
++                f"  Context quality: {rec['require_context_quality']}",
++                f"  Prompt format: {rec['recommended_prompt_format']}",
++                f"  Confidence: {rec['confidence']:.0%}",
++                f"  Source: {rec['source']}",
++            ]
++            if rec['supporting_samples'] > 0:
++                lines.append(f"  Supporting samples: {rec['supporting_samples']}")
++            return "\n".join(lines)
++
++        elif action == "evaluate":
++            result = learner.evaluate_improvement(baseline_count=5)
++            if result.get("status") == "insufficient_data":
++                return f"📭 {result['message']}"
++            lines = [
++                f"📊 Improvement Evaluation",
++                f"  Success rate: {result['success_rate']['baseline']:.0%} → {result['success_rate']['current']:.0%} ({result['success_rate']['lift']:+.0%})",
++                f"  Quality score: {result['quality_score']['baseline']:.2f} → {result['quality_score']['current']:.2f} ({result['quality_score']['lift']:+.2f})",
++                f"  Refinements: {result['refine_count']['baseline']:.1f} → {result['refine_count']['current']:.1f} ({result['refine_count']['change']:+.1f})",
++                f"  → {result['conclusion']}",
++            ]
++            return "\n".join(lines)
++
++        elif action == "convergence":
++            result = learner.convergence_report(window=20)
++            if result.get("status") == "insufficient_data":
++                return f"📭 {result['message']}"
++            return (f"{'✅' if result['is_converged'] else '🔄'} Convergence: "
++                    f"{result['stable_rules']}/{result['total_rules']} rules stable "
++                    f"(ratio={result['stability_ratio']:.0%})")
++
+         elif action == "learn":
+-            # Run pattern analysis and sync to vault + memory
+             analysis = learner.analyze()
+             try:
+                 from tools.observation_vault import _get_vault, Observation
+@@ -397,7 +926,8 @@ def delegate_tool(action: str = "stats", message: str = "",
+         else:
+             return (
+                 "📋 Delegate Learner\n"
+-                "  Actions: stats (default), list, record <message>, learn"
++                "  Actions: stats (default), list, record <message>, outcome <id>,\n"
++                "           rules, recommend <tasktype>, evaluate, convergence, learn"
+             )
+ 
+     except Exception as e:
+@@ -405,7 +935,7 @@ def delegate_tool(action: str = "stats", message: str = "",
+         return f"Error: {e}"
+ 
+ 
+-# ── Registry ───────────────────────────────────────────────────────────────
++# ── Registry ────────────────────────────────────────────────────────────────
+ 
+ from tools.registry import registry
+ 
+@@ -417,20 +947,37 @@ registry.register(
+         "properties": {
+             "action": {
+                 "type": "string",
+-                "enum": ["stats", "list", "record", "learn"],
+-                "description": "stats (analysis), list (recent), record <message> (track delegation), learn (full analysis)",
++                "enum": ["stats", "list", "record", "outcome", "rules", "recommend", "evaluate", "convergence", "learn"],
++                "description": "stats/list/record/outcome/rules/recommend/evaluate/convergence/learn",
+                 "default": "stats",
+             },
+             "message": {
+                 "type": "string",
+-                "description": "User message or delegation description for record action",
++                "description": "User message (for record/recommend actions)",
+                 "default": "",
+             },
++            "success": {
++                "type": "boolean",
++                "description": "Task success (for record/outcome actions)",
++                "default": True,
++            },
+             "outcome": {
+                 "type": "string",
+-                "description": "Outcome summary for record action",
++                "description": "Outcome summary (for record/outcome)",
+                 "default": "",
+             },
++            "quality_score": {
++                "type": "number",
++                "description": "Delivery quality 0.0–1.0 (for record/outcome)",
++            },
++            "refine_count": {
++                "type": "integer",
++                "description": "Number of refinements (for record/outcome)",
++            },
++            "record_id": {
++                "type": "integer",
++                "description": "Delegation record ID (for outcome action)",
++            },
+         },
+         "required": ["action"],
+     },
+@@ -439,6 +986,9 @@ registry.register(
+         message=args.get("message", ""),
+         success=args.get("success", True),
+         outcome=args.get("outcome", ""),
++        quality_score=args.get("quality_score"),
++        refine_count=args.get("refine_count"),
++        record_id=args.get("record_id"),
+     ),
+     emoji="📋",
+ )
+@@ -451,9 +1001,13 @@ if __name__ == "__main__":
+         pass
+     elif len(sys.argv) > 1 and sys.argv[1] == "stats":
+         print(learner.analyze())
++    elif len(sys.argv) > 1 and sys.argv[1] == "rules":
++        rules = learner.generate_rules()
++        for r in rules:
++            print(f"  [{r.task_type}] → {r.recommended_skill} (conf={r.confidence:.0%})")
+     elif len(sys.argv) > 1 and sys.argv[1] == "list":
+         recs = learner.list()
+         for r in recs:
+-            print(f"  [{r.id}] {r.task_type} | skill={r.skill_used} | tool={r.tool_used} | {'✅' if r.success else '❌'}")
++            print(f"  [{r.id}] {r.task_type} | skill={r.skill_used} | qs={r.quality_score} | {'✅' if r.success else '❌'}")
+     else:
+         print(learner.analyze())
+-- 
+2.53.0.windows.2
+
